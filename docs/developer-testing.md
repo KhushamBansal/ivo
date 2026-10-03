@@ -6,10 +6,23 @@
 python -m pytest -q
 ```
 
+The chat-path tests run the real graph, so with real keys in `.env` they contact providers and LangSmith. To keep the suite fully offline, blank the keys for the run:
+
+```bash
+env \
+  OPENAI_API_KEY='' \
+  ANTHROPIC_API_KEY='' \
+  GOOGLE_API_KEY='' \
+  XAI_API_KEY='' \
+  LANGCHAIN_API_KEY='' \
+  LANGCHAIN_TRACING_V2=false \
+  python -m pytest -q
+```
+
 ## Phase 11 Focused Suite
 
 ```powershell
-python -m pytest tests/test_phase11_e2e_chat_memory_pipeline.py tests/test_phase11_e2e_worker_lifecycle.py tests/test_phase11_e2e_semantic_lifecycle.py tests/test_phase11_e2e_episodic_lifecycle.py tests/test_phase11_e2e_procedural_lifecycle.py tests/test_phase11_e2e_approval_skill_promotion.py tests/test_phase11_e2e_observability_readonly.py tests/test_phase11_startup_config_validation.py tests/test_phase11_api_frontend_regression.py tests/test_phase11_architecture_wiring.py -q
+python -m pytest tests/test_phase11_e2e_chat_memory_pipeline.py tests/test_phase11_e2e_worker_lifecycle.py tests/test_phase11_e2e_observability_readonly.py tests/test_phase11_startup_config_validation.py tests/test_phase11_api_frontend_regression.py tests/test_phase11_architecture_wiring.py -q
 ```
 
 ## Core Regression Suites
@@ -20,11 +33,13 @@ Memory jobs and worker:
 python -m pytest tests/test_phase3a_memory_jobs.py tests/test_phase3a_graph_enqueue.py tests/test_phase3b_worker_repository.py tests/test_phase3b_worker_step.py tests/test_phase3b_router_handlers.py -q
 ```
 
-Short-term, episodic, semantic, procedural, retrieval, and observability:
+Short-term memory, cognee long-term memory, retrieval, and observability:
 
 ```powershell
-python -m pytest tests/test_phase5b_graph_short_term.py tests/test_phase5b_summary_job_handler.py tests/test_phase6b_episode_handler.py tests/test_phase7c_consolidation_handler.py tests/test_phase8c_skill_promotion_handler.py tests/test_phase9b_graph_retrieval_integration.py tests/test_phase10_memory_observability_api.py -q
+python -m pytest tests/test_phase5b_graph_short_term.py tests/test_phase5b_summary_job_handler.py tests/test_cognee_memory.py tests/test_jev_cognee_memory.py tests/test_e2e.py tests/test_phase10_memory_observability_api.py -q
 ```
+
+`tests/test_e2e.py::test_e2e_conversation_is_remembered_through_cognee` covers the full loop: Jev decisions, chat recall, the worker's session write, the idle merge, and recall of the new turn. `tests/test_jev_cognee_memory.py` covers storage, idle merge, retrieval, context management, Jev tool review, failure handling, and session isolation.
 
 API and frontend smoke:
 
@@ -45,18 +60,30 @@ Use `tmp_path` for:
 
 - Temporary SQLite databases.
 - Temporary `.agent` workspaces.
-- Temporary `.agent/skills` roots.
-- Temporary `MEMORY.md`, `SOUL.md`, and `SKILL.md`.
+- Temporary `SOUL.md`.
 
 Use `monkeypatch` to patch:
 
 - `src.db.DB_PATH`
-- `src.config.MEMORY_PATH`
-- `src.config.SKILL_PATH`
-- `src.memory.skill_files.SKILL_PATH`
 - LLM router resolution helpers.
 
 Do not use the real user `.agent` directory in tests.
+
+## cognee In Tests
+
+Tests never touch a real cognee install. `tests/conftest.py` provides:
+
+- `isolate_cognee_memory` (autouse): installs a disabled `CogneeMemory`, so recall returns nothing and `cognee_*` jobs fail as "disabled".
+- `fake_cognee`: installs `CogneeMemory` backed by `FakeCogneeModule`, an in-memory stand-in for cognee 1.x (`remember` with and without `session_id`, `improve`, `search`, `forget`, `SearchType`, `config`). Session entries only reach the searchable `graph` through `improve`. Set `improve_result` to simulate errored or lock-held merges. Inspect `sessions`, `graph`, `remember_calls`, `improve_calls`, and `search_calls`.
+- `isolate_cognee_memory` also installs an unconfigured Jev, so no test can reach a real Jev endpoint.
+- `fake_jev`: installs a configured Jev whose answers you control. Set `.memory` (`{"should_store", "should_retrieve"}`), `.tool` (`{"requires_approval", "reason"}`), `.raw` for malformed output, or `.fail = True` to simulate a timeout. Inspect `.calls`.
+- Patch `src.memory.job_handlers._utcnow` to move the session-idle clock.
+
+Seed knowledge through the real adapter so the loop thread and kwarg filtering are exercised:
+
+```python
+get_cognee_memory().remember_permanent(["Fact about the user (profile): prefers pytest"])
+```
 
 ## Fake LLM Guidance
 
@@ -87,13 +114,13 @@ rg -n "run_memory_worker_loop|process_one_memory_job" src/startup.py src/api/ser
 Chat/retrieval LLM scan:
 
 ```powershell
-rg -n "resolve_secondary_llm|get_secondary_llm|\\.invoke\\(" src/harness/graph.py src/memory/retrieval_planner.py src/memory/context_assembler.py src/memory/retrieval_sources.py src/api/server.py
+rg -n "resolve_secondary_llm|get_secondary_llm|\\.invoke\\(" src/harness/graph.py src/memory/cognee_memory.py src/api/server.py
 ```
 
 Read-only retrieval/observability scan:
 
 ```powershell
-rg -n "INSERT|UPDATE|DELETE|commit\\(|enqueue_|create_version|create_approval_request|add_explicit_fact|record_used|reload_active_skills" src/memory/retrieval_planner.py src/memory/context_assembler.py src/memory/retrieval_sources.py src/memory/observability.py
+rg -n "INSERT|UPDATE|DELETE|commit\\(|enqueue_|create_approval_request|\\.remember|\\.merge_session\\(" src/memory/observability.py
 ```
 
 Privacy scan:
