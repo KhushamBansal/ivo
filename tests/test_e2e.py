@@ -25,13 +25,13 @@ def temp_db(tmp_path, monkeypatch):
     init_db(db_file)
     return {"db": db_file, "mem": mem_file}
 
-def test_e2e_conversation_is_remembered_through_cognee(temp_db, fake_cognee, fake_jev, stub_primary_llm, monkeypatch):
+def test_e2e_conversation_is_remembered_through_cognee(temp_db, fake_cognee, fake_jev, fake_distiller, stub_primary_llm, monkeypatch):
     db_path = temp_db["db"]
     memory = get_cognee_memory()
     memory.remember_permanent(["Fact about the user (user_preference): User prefers dark mode UI and Python"])
 
-    # 1. Jev asks for retrieval and storage: chat recalls the existing fact.
-    fake_jev.memory = {"should_store": True, "should_retrieve": True}
+    # 1. Jev gates retrieval: chat recalls the existing fact. Nothing is stored on the chat path.
+    fake_jev.memory = {"should_retrieve": True}
     input_state = {
         "messages": [HumanMessage(content="Remember that my name is Sam and I prefer morning meetings with Python demos")],
         "session_id": "e2e_session_01",
@@ -44,23 +44,21 @@ def test_e2e_conversation_is_remembered_through_cognee(temp_db, fake_cognee, fak
     }
     result = agent_app.invoke(input_state)
     assert result["retrieval_triggered"] is True
-    assert result["memory_storage_decision"]["should_store"] is True
     assert len(result["messages"]) >= 2
-
-    # 2. The worker writes the turn into the session graph; the merge waits for idle.
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    monkeypatch.setattr("src.memory.job_handlers._utcnow", lambda: now)
-    write = process_one_memory_job("e2e-worker", db_path=db_path, now=now)
-    assert (write.job_type, write.status) == ("memory_session_write", "SUCCEEDED")
     assert memory.recall("When does Sam prefer meetings?").memories == []
 
-    # 3. After the idle timeout the session merges into the main graph and becomes recallable.
-    later = now + timedelta(minutes=31)
+    # 2. Once the chat is idle, the worker consolidates the raw transcript into distilled facts.
+    fake_distiller.facts = ["The user's name is Sam.", "Sam prefers morning meetings with Python demos."]
+    later = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=31)
     monkeypatch.setattr("src.memory.job_handlers._utcnow", lambda: later)
     merge = process_one_memory_job("e2e-worker", db_path=db_path, now=later)
     assert (merge.job_type, merge.status) == ("memory_session_merge", "SUCCEEDED")
+    assert "Remember that my name is Sam" in fake_distiller.prompts[-1]
+
+    # 3. The facts are now in the main graph and recallable; the transcript itself is not stored.
     recalled = memory.recall("When does Sam prefer meetings?")
     assert any("morning meetings" in item.content for item in recalled.memories)
+    assert not any("Remember that" in item.content for item in recalled.memories)
 
 def test_e2e_sub_agent_delegation(temp_db):
     tool_output = spawn_agent.invoke({

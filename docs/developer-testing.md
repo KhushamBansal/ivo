@@ -31,10 +31,10 @@ python -m pytest tests/test_phase3a_memory_jobs.py tests/test_phase3a_graph_enqu
 Short-term memory, cognee long-term memory, retrieval, and observability:
 
 ```powershell
-python -m pytest tests/test_phase5b_graph_short_term.py tests/test_phase5b_summary_job_handler.py tests/test_cognee_memory.py tests/test_jev_cognee_memory.py tests/test_e2e.py tests/test_phase10_memory_observability_api.py -q
+python -m pytest tests/test_phase5b_graph_short_term.py tests/test_phase5b_summary_job_handler.py tests/test_cognee_memory.py tests/test_jev_cognee_memory.py tests/test_session_consolidation.py tests/test_e2e.py tests/test_phase10_memory_observability_api.py -q
 ```
 
-`tests/test_e2e.py::test_e2e_conversation_is_remembered_through_cognee` covers the full loop: Jev decisions, chat recall, the worker's session write, the idle merge, and recall of the new turn. `tests/test_jev_cognee_memory.py` covers storage, idle merge, retrieval, context management, Jev tool review, failure handling, and session isolation.
+`tests/test_e2e.py::test_e2e_conversation_is_remembered_through_cognee` covers the full loop: Jev retrieval gate, chat recall, idle consolidation of the raw transcript, and recall of the new facts. `tests/test_session_consolidation.py` covers scheduling, transcript filtering, distillation, create-then-update-in-place, watermarks, backlogs, failures, and the save/rename endpoints. `tests/test_jev_cognee_memory.py` covers retrieval, context management, Jev tool review, and failure handling.
 
 API and frontend smoke:
 
@@ -69,10 +69,11 @@ Do not use the real user `.agent` directory in tests. `tests/conftest.py` enforc
 Tests never touch a real cognee install. `tests/conftest.py` provides:
 
 - `isolate_cognee_memory` (autouse): installs a disabled `CogneeMemory`, so recall returns nothing and `cognee_*` jobs fail as "disabled".
-- `fake_cognee`: installs `CogneeMemory` backed by `FakeCogneeModule`, an in-memory stand-in for cognee 1.x (`remember` with and without `session_id`, `improve`, `search`, `forget`, `SearchType`, `config`). Session entries only reach the searchable `graph` through `improve`. Set `improve_result` to simulate errored or lock-held merges. Inspect `sessions`, `graph`, `remember_calls`, `improve_calls`, and `search_calls`.
+- `fake_cognee`: installs `CogneeMemory` backed by `FakeCogneeModule`, an in-memory stand-in for cognee 1.x (`remember`, including `DataItem` with a pinned `data_id`; `update` in place; `search`; `forget`; `SearchType`; `config`). Set `remember_result` to simulate an errored write. Inspect `documents` (per dataset, by data_id), `graph`, `remember_calls`, `update_calls`, and `search_calls`.
+- `fake_distiller`: replaces the secondary LLM used by session consolidation. By default each new `User:` line becomes a fact; set `.facts`, `.raw`, or `.fail` to control it, and inspect `.prompts`.
 - `isolate_cognee_memory` also installs an unconfigured Jev, so no test can reach a real Jev endpoint.
-- `fake_jev`: installs a configured Jev whose answers you control. Set `.memory` (`{"should_store", "should_retrieve"}`), `.tool` (`{"requires_approval", "reason"}`), `.raw` for malformed output, or `.fail = True` to simulate a timeout. Inspect `.calls`.
-- Patch `src.memory.job_handlers._utcnow` to move the session-idle clock.
+- `fake_jev`: installs a configured Jev whose answers you control. Set `.memory` (`{"should_retrieve"}`), `.tool` (`{"requires_approval", "reason"}`), `.raw` for malformed output, or `.fail = True` to simulate a timeout. Inspect `.calls`.
+- Patch `src.memory.job_handlers._utcnow` (worker) and `src.memory.jobs._utc_naive` (scheduling) to move the session-idle clock; see the `clock` fixture in `tests/test_session_consolidation.py`.
 
 Seed knowledge through the real adapter so the loop thread and kwarg filtering are exercised:
 
@@ -120,7 +121,7 @@ rg -n "resolve_secondary_llm|get_secondary_llm|\\.invoke\\(" src/harness/graph.p
 Read-only retrieval/observability scan:
 
 ```powershell
-rg -n "INSERT|UPDATE|DELETE|commit\\(|enqueue_|create_approval_request|\\.remember|\\.merge_session\\(" src/memory/observability.py
+rg -n "INSERT|UPDATE|DELETE|commit\\(|enqueue_|create_approval_request|\\.remember|\\.write_session_document\\(" src/memory/observability.py
 ```
 
 Privacy scan:

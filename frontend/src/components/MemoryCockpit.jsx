@@ -134,7 +134,7 @@ export default function MemoryCockpit({ onRefresh }) {
             <Badge value={backend.available ? "available" : "unavailable"} />
             <span className="lede">dataset <code>{backend.dataset_name}</code></span>
             <span className="lede">search <code>{backend.search_type}</code></span>
-            <span className="lede">idle merge after <code>{backend.session_idle_timeout_minutes} min</code></span>
+            <span className="lede">consolidates after <code>{backend.session_idle_timeout_minutes} min</code></span>
             {!backend.storage_enabled ? <Badge value="storage off" /> : null}
             {!backend.retrieval_enabled ? <Badge value="retrieval off" /> : null}
             {backend.version ? <span className="lede">cognee <code>{backend.version}</code></span> : null}

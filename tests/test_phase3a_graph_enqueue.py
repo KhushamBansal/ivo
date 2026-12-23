@@ -38,13 +38,6 @@ def _cognee_enabled(fake_cognee):
     return fake_cognee
 
 
-@pytest.fixture(autouse=True)
-def _jev_says_store(fake_jev):
-    # node_consolidate asks Jev about storage after the answer; default to "worth storing".
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
-    return fake_jev
-
-
 def _completed_state(approval_status="NONE"):
     return {
         "messages": [
@@ -68,81 +61,40 @@ def _completed_state(approval_status="NONE"):
     }
 
 
-def test_node_consolidate_enqueues_session_write_job(temp_db):
+def test_node_consolidate_schedules_session_consolidation(temp_db):
     result = node_consolidate(_completed_state())
     jobs = _memory_jobs(temp_db)
 
-    assert len(jobs) >= 1
-    assert jobs[0]["job_type"] == "memory_session_write"
+    assert len(jobs) == 1
+    assert jobs[0]["job_type"] == "memory_session_merge"
     assert jobs[0]["status"] == "QUEUED"
     assert jobs[0]["session_id"] == "phase3a-graph"
     assert jobs[0]["result_json"] is None
-    assert jobs[0]["error_message"] is None
     assert jobs[0]["locked_by"] is None
     assert jobs[0]["started_at"] is None
-    assert result["memory_job_ids"][0] == jobs[0]["id"]
+    assert result == {"memory_job_ids": [jobs[0]["id"]]}
 
 
-def test_successful_graph_turn_stores_only_when_jev_says_so(temp_db, fake_jev, stub_primary_llm):
+def test_graph_turn_schedules_consolidation_without_asking_jev_to_store(temp_db, fake_jev, stub_primary_llm):
     state = {
         "messages": [HumanMessage(content="Remember that I prefer careful migrations.")],
         "session_id": "phase3a-agent",
-        "summary": "",
-        "token_count": 0,
-        "retrieval_triggered": False,
-        "retrieved_memories": [],
-        "pending_approval_id": None,
         "approval_status": None,
         "provider": "openai",
         "model_name": "gpt-4o-mini",
     }
 
-    fake_jev.memory = {"should_store": False, "should_retrieve": False}
-    agent_app.invoke(state)
-    assert _memory_jobs(temp_db) == []
-
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
-    result = agent_app.invoke({**state, "session_id": "phase3a-agent-2"})
+    result = agent_app.invoke(state)
     jobs = _memory_jobs(temp_db)
 
     assert result.get("memory_job_ids")
-    assert [job["job_type"] for job in jobs] == ["memory_session_write"]
-    assert all(job["status"] == "QUEUED" for job in jobs)
+    assert [job["job_type"] for job in jobs] == ["memory_session_merge"]
+    # Jev only gated retrieval for this turn; nothing decided storage on the chat path.
+    assert [call["kind"] for call in fake_jev.calls] == ["retrieve"]
+    assert "memory_storage_decision" not in result
 
 
-def test_turn_not_worth_storing_enqueues_no_job(temp_db, fake_jev):
-    fake_jev.memory = {"should_store": False, "should_retrieve": False}
-
-    result = node_consolidate(_completed_state())
-
-    assert result["memory_job_ids"] == []
-    assert result["memory_storage_decision"]["should_store"] is False
-    assert _count_rows(temp_db, "memory_jobs") == 0
-
-
-def test_storage_decision_sees_the_final_answer(temp_db, fake_jev):
-    result = node_consolidate(_completed_state())
-
-    [call] = [c for c in fake_jev.calls if c["kind"] == "store"]
-    assert "User message: Remember that I prefer careful migrations." in call["user"]
-    assert "Assistant reply: I will keep migrations careful and additive." in call["user"]
-    decision = result["memory_storage_decision"]
-    assert (decision["should_store"], decision["source"], decision["error_category"]) == (True, "jev", None)
-    assert decision["memory"] == "Remember that I prefer careful migrations."
-
-
-def test_only_the_distilled_memory_is_queued(temp_db, fake_jev):
-    fake_jev.memory = {"should_store": True, "memory": "The user prefers careful, additive migrations."}
-
-    node_consolidate(_completed_state())
-
-    [job] = _memory_jobs(temp_db)
-    import json
-
-    assert json.loads(job["payload_json"])["text"] == "The user prefers careful, additive migrations."
-
-
-def test_offline_fallback_reply_skips_storage_and_jev(temp_db, fake_jev):
+def test_turn_with_failed_reply_still_schedules_consolidation(temp_db, fake_jev):
     from src.harness.graph import _offline_ai_message
 
     state = _completed_state()
@@ -151,27 +103,11 @@ def test_offline_fallback_reply_skips_storage_and_jev(temp_db, fake_jev):
 
     result = node_consolidate(state)
 
-    assert result["memory_job_ids"] == [] and result["memory_storage_decision"] is None
-    assert fake_jev.calls == []
-    assert _count_rows(temp_db, "memory_jobs") == 0
-
-
-def test_paused_and_rejected_turns_do_not_ask_jev_about_storage(temp_db, fake_jev):
-    node_consolidate(_completed_state(approval_status="PENDING"))
-    node_consolidate(_completed_state(approval_status="REJECTED"))
-
-    assert fake_jev.calls == []
+    assert len(result["memory_job_ids"]) == 1 and fake_jev.calls == []
 
 
 def test_hitl_pending_enqueues_no_job(temp_db):
     result = node_consolidate(_completed_state(approval_status="PENDING"))
-
-    assert result == {"memory_job_ids": []}
-    assert _count_rows(temp_db, "memory_jobs") == 0
-
-
-def test_hitl_rejected_enqueues_no_job(temp_db):
-    result = node_consolidate(_completed_state(approval_status="REJECTED"))
 
     assert result == {"memory_job_ids": []}
     assert _count_rows(temp_db, "memory_jobs") == 0
@@ -182,8 +118,7 @@ def test_node_consolidate_does_not_call_cognee_inline(temp_db, fake_cognee):
     result = node_consolidate(_completed_state())
 
     assert result["memory_job_ids"]
-    assert fake_cognee.remember_calls == []
-    assert fake_cognee.improve_calls == []
+    assert fake_cognee.remember_calls == [] and fake_cognee.update_calls == []
 
 
 def test_node_consolidate_does_not_call_get_secondary_llm(temp_db, monkeypatch):

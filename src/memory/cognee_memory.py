@@ -3,20 +3,20 @@
 This module is the only place that talks to cognee.
 
 Storage (background worker only):
-    ``remember_in_session()`` -> ``cognee.remember(..., session_id=...)`` writes
-    a worth-storing turn into the cognee session cache for that conversation.
-    ``merge_session()`` -> ``cognee.improve(session_ids=[...])`` bridges the
-    session into the main graph once the conversation has been idle.
-    ``remember_permanent()`` -> ``cognee.remember(...)`` without a session, for
-    explicit writes (API facts and procedures, legacy backfill).
+    ``write_session_document()`` stores one chat session's distilled facts in
+    the main graph: ``cognee.remember`` with a pinned ``data_id`` the first time,
+    ``cognee.update`` in place afterwards (see ``src/memory/consolidation.py``).
+    ``remember_permanent()`` -> ``cognee.remember(...)`` for explicit writes
+    (API facts and procedures, legacy backfill).
 
 Retrieval (chat):
     ``recall()`` -> ``cognee.search`` over the main graph dataset with
     ``only_context=True``, so cognee returns context and the primary LLM
-    writes the answer. Session caches are never searched.
+    writes the answer.
 
-Sessions are scoped by user (``MEMORY_USER_ID``) so they cannot collide, and a
-non-default user gets its own main-graph dataset.
+cognee's own session cache is not used: the conversation itself lives in
+SQLite ``raw_turns``, so caching is disabled. A non-default ``MEMORY_USER_ID``
+gets its own main-graph dataset.
 
 cognee is async and caches database engines per event loop, so every call runs
 on one dedicated background loop thread. cognee is imported lazily: when it is
@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
@@ -47,8 +48,8 @@ class CogneeUnavailableError(RuntimeError):
     """Raised when cognee is disabled, not installed, or failed to initialize."""
 
 
-class CogneeMergeError(RuntimeError):
-    """A session merge did not complete and should be retried."""
+class CogneeWriteError(RuntimeError):
+    """A cognee write did not complete and should be retried."""
 
 
 @dataclass(frozen=True)
@@ -100,14 +101,6 @@ class RecallResult:
         return header + "\n" + "\n".join(lines)
 
 
-@dataclass(frozen=True)
-class MergeOutcome:
-    # "completed": merged; "covered": a concurrent run will include these entries;
-    # "skipped": cognee had nothing to do.
-    status: str
-    session_key: str
-
-
 def _normalize(text: str) -> str:
     return " ".join(str(text or "").lower().split())
 
@@ -119,11 +112,6 @@ def _safe_part(value: str) -> str:
         return cleaned
     # Sanitising can merge distinct ids; a short hash keeps them apart.
     return f"{cleaned}-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
-
-
-def session_key(user_id: str, session_id: str) -> str:
-    """The cognee session id for one user's conversation."""
-    return f"{_safe_part(user_id)}__{_safe_part(session_id)}"
 
 
 def _estimate_tokens(text: str) -> int:
@@ -162,8 +150,11 @@ def prepare_cognee_environment(
     set_default("DATA_ROOT_DIRECTORY", str(data_dir / "data"))
     # A personal assistant should not phone home with usage telemetry by default.
     set_default("TELEMETRY_DISABLED", "1")
-    # Session -> main graph merges are driven by our idle timeout, not cognee's own debounce.
+    # Consolidation is driven by our idle timeout, not cognee's own improve debounce.
     set_default("IMPROVE_AUTO_ENABLED", "false")
+    # The transcript lives in SQLite raw_turns; cognee's session cache (and the
+    # per-turn feedback LLM call it enables) is not used.
+    set_default("CACHING", "false")
     return applied
 
 
@@ -406,36 +397,48 @@ class CogneeMemory:
 
     # -- write path (worker only) ----------------------------------------
 
-    def remember_in_session(self, text: str, *, user_id: str, session_id: str, timeout: Optional[float] = 300) -> str:
-        """Add one worth-storing turn to the conversation's cognee session cache.
+    def write_session_document(
+        self,
+        text: str,
+        *,
+        user_id: Optional[str],
+        data_id: str,
+        dataset_id: Optional[str] = None,
+        custom_prompt: Optional[str] = None,
+        timeout: Optional[float] = 600,
+    ) -> Optional[str]:
+        """Create or replace one chat session's facts document in the main graph, in a single cognee call.
 
-        cognee saves the entry first and then embeds it for session recall. That
-        embedding step fails open but retries with backoff for a minute or two when
-        the embedding provider is down, so the timeout is generous: cutting it short
-        would retry a write that already landed and duplicate the entry.
+        Without ``dataset_id`` (first consolidation) the document is created with
+        ``remember()`` under the pinned ``data_id``; with it, ``update()`` replaces
+        that document and its graph in place, so re-consolidating a session never
+        leaves a second copy. Returns the dataset id to store for the next update.
         """
         content = (text or "").strip()
-        key = session_key(user_id, session_id)
         if not content:
-            return key
+            raise ValueError("session document requires non-empty text")
+        cognee = self._module()
+        if dataset_id:
+            update = getattr(cognee, "update", None)
+            if update is None:
+                raise CogneeUnavailableError("installed cognee has no update(); cognee>=1.6 is required")
+            kwargs = _supported_kwargs(update, {"custom_prompt": custom_prompt})
+            result = self._run(
+                update(data_id=uuid.UUID(str(data_id)), data=content, dataset_id=uuid.UUID(str(dataset_id)), **kwargs),
+                timeout,
+            )
+            _raise_if_errored(result)
+            return str(dataset_id)
+
         remember = self._remember_fn()
         kwargs = _supported_kwargs(
             remember,
-            {"dataset_name": self.dataset_for(user_id), "session_id": key, "self_improvement": False},
+            {"dataset_name": self.dataset_for(user_id), "self_improvement": False, "custom_prompt": custom_prompt},
         )
-        self._run(remember(content, **kwargs), timeout)
-        return key
-
-    def merge_session(self, *, user_id: str, session_id: str, timeout: Optional[float] = None) -> MergeOutcome:
-        """Bridge a session cache into the main graph. Raises CogneeMergeError when it should be retried."""
-        cognee = self._module()
-        improve = getattr(cognee, "improve", None)
-        if improve is None:
-            raise CogneeUnavailableError("installed cognee has no improve(); cognee>=1.6 is required")
-        key = session_key(user_id, session_id)
-        kwargs = _supported_kwargs(improve, {"session_ids": [key]})
-        result = self._run(improve(self.dataset_for(user_id), **kwargs), timeout)
-        return MergeOutcome(status=_interpret_improve_result(result), session_key=key)
+        result = self._run(remember(_data_item(cognee, content, data_id), **kwargs), timeout)
+        _raise_if_errored(result)
+        resolved = getattr(result, "dataset_id", None) or (result.get("dataset_id") if isinstance(result, dict) else None)
+        return str(resolved) if resolved else None
 
     def remember_permanent(self, texts: Sequence[str], *, user_id: Optional[str] = None, timeout: Optional[float] = None) -> None:
         """Write explicit knowledge straight into the main graph (add + cognify)."""
@@ -606,27 +609,25 @@ def _active_provider_name() -> str:
     return get_active_provider()
 
 
-def _interpret_improve_result(result: Any) -> str:
-    """Map cognee's ImproveResult onto completed/covered/skipped, raising when a retry is needed."""
+def _raise_if_errored(result: Any) -> None:
+    """remember()/update() report pipeline failures in their result; surface them as retryable errors."""
     if result is None:
-        return "completed"
+        return
     status = getattr(result, "status", None)
-    if status is None and isinstance(result, dict):
-        status = result.get("status")
-    error = getattr(result, "error", None) or (result.get("error") if isinstance(result, dict) else None)
-    if status == "errored" or error:
-        raise CogneeMergeError(f"improve errored: {str(error or 'stage error')[:200]}")
-    if status == "running":
-        raise CogneeMergeError("improve still running")
-    if status == "skipped":
-        stages = getattr(result, "stages", None) or []
-        lock_held = any(getattr(stage, "reason", None) == "lock_held" for stage in stages)
-        if lock_held:
-            if getattr(result, "rerun_requested", False):
-                return "covered"
-            raise CogneeMergeError("improve lock held by another run")
-        return "skipped"
-    return "completed"
+    error = getattr(result, "error", None)
+    if isinstance(result, dict):
+        status = status or result.get("status")
+        error = error or result.get("error")
+    if str(status or "").lower() in {"errored", "failed", "error"} or error:
+        raise CogneeWriteError(f"cognee write errored: {str(error or status)[:200]}")
+
+
+def _data_item(cognee: Any, content: str, data_id: str) -> Any:
+    """Wrap text so cognee stores it under our deterministic data_id."""
+    data_item_cls = getattr(cognee, "DataItem", None)
+    if data_item_cls is None:
+        from cognee.tasks.ingestion.data_item import DataItem as data_item_cls  # noqa: PLC0415, N813
+    return data_item_cls(data=content, data_id=uuid.UUID(str(data_id)))
 
 
 _DEFAULT: Optional[CogneeMemory] = None

@@ -85,7 +85,7 @@ def test_observability_endpoints_are_read_only_and_report_subsystems(temp_db, fa
     _teach("Fact about the user (profile): User prefers observability")
     _seed_observability_rows(temp_db)
     before = _counts(temp_db)
-    graph_before = (len(fake_cognee.remember_calls), len(fake_cognee.improve_calls))
+    graph_before = (len(fake_cognee.remember_calls), len(fake_cognee.update_calls))
 
     endpoints = [
         ("GET", "/api/memory/observability/health"),
@@ -112,7 +112,7 @@ def test_observability_endpoints_are_read_only_and_report_subsystems(temp_db, fa
     assert trace["candidate_count"] == 1
     assert "observability" in trace["candidates"][0]["content_preview"]
     assert _counts(temp_db) == before
-    assert (len(fake_cognee.remember_calls), len(fake_cognee.improve_calls)) == graph_before
+    assert (len(fake_cognee.remember_calls), len(fake_cognee.update_calls)) == graph_before
 
 
 def test_jobs_dead_letter_and_trace_redact_payloads(temp_db, fake_cognee):

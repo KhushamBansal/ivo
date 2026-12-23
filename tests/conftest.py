@@ -92,7 +92,7 @@ def isolate_direct_provider_env(monkeypatch, tmp_path_factory):
 
 
 class FakeCogneeModule:
-    """In-memory stand-in for cognee 1.x: session caches, improve() merges, main-graph search."""
+    """In-memory stand-in for cognee 1.x: remember (optionally under a pinned data_id), update in place, search."""
 
     class SearchType:
         GRAPH_COMPLETION = "GRAPH_COMPLETION"
@@ -111,67 +111,85 @@ class FakeCogneeModule:
         def data_root_directory(self, path):
             self.data_root = path
 
-    class ImproveResult:
-        def __init__(self, status="completed", stages=None, rerun_requested=False, error=None):
+    class DataItem:
+        def __init__(self, data, data_id=None, label=None):
+            self.data = data
+            self.data_id = data_id
+            self.label = label
+
+    class RememberResult:
+        def __init__(self, dataset_id, status="completed", error=None):
+            self.dataset_id = dataset_id
             self.status = status
-            self.stages = stages or []
-            self.rerun_requested = rerun_requested
             self.error = error
 
     __version__ = "fake"
 
     def __init__(self):
-        self.sessions = {}  # session_id -> list of texts
-        self.graph = {}  # dataset -> list of texts
+        self.loose = {}  # dataset -> texts remembered without a data_id
+        self.documents = {}  # dataset -> {data_id: text}
         self.remember_calls = []
-        self.improve_calls = []
+        self.update_calls = []
         self.search_calls = []
-        self.improve_result = None
+        self.remember_result = None  # set to a RememberResult to simulate errors
         self.config = self._Config()
 
-    async def remember(self, data, dataset_name="main_dataset", *, session_id=None, self_improvement=True, **kwargs):
-        self.remember_calls.append({"dataset_name": dataset_name, "session_id": session_id, "self_improvement": self_improvement})
-        items = data if isinstance(data, list) else [data]
-        if session_id is not None:
-            self.sessions.setdefault(session_id, []).extend(items)
-        else:
-            self.graph.setdefault(dataset_name, []).extend(items)
+    @staticmethod
+    def dataset_id_for(dataset_name):
+        import uuid
 
-    async def improve(self, dataset="main_dataset", *, session_ids=None, **kwargs):
-        self.improve_calls.append({"dataset": dataset, "session_ids": list(session_ids or [])})
-        if self.improve_result is not None:
-            return self.improve_result
-        for session_id in session_ids or []:
-            for text in self.sessions.get(session_id, []):
-                if text not in self.graph.setdefault(dataset, []):
-                    self.graph[dataset].append(text)
-        return self.ImproveResult()
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"fake-dataset:{dataset_name}"))
+
+    @property
+    def graph(self):
+        """Everything searchable, per dataset (loose texts first, then documents)."""
+        names = list(dict.fromkeys(list(self.loose) + list(self.documents)))
+        return {name: list(self.loose.get(name, [])) + list(self.documents.get(name, {}).values()) for name in names}
+
+    async def remember(self, data, dataset_name="main_dataset", *, self_improvement=True, custom_prompt=None, **kwargs):
+        self.remember_calls.append({"dataset_name": dataset_name, "self_improvement": self_improvement, "custom_prompt": custom_prompt})
+        if self.remember_result is not None:
+            return self.remember_result
+        for item in data if isinstance(data, list) else [data]:
+            if isinstance(item, self.DataItem) and item.data_id is not None:
+                self.documents.setdefault(dataset_name, {})[str(item.data_id)] = item.data
+            else:
+                self.loose.setdefault(dataset_name, []).append(getattr(item, "data", item))
+        return self.RememberResult(dataset_id=self.dataset_id_for(dataset_name))
+
+    async def update(self, data_id, data, dataset_id, custom_prompt=None, **kwargs):
+        self.update_calls.append({"data_id": str(data_id), "dataset_id": str(dataset_id), "custom_prompt": custom_prompt})
+        dataset_name = next((name for name in self.documents if self.dataset_id_for(name) == str(dataset_id)), None)
+        if dataset_name is None or str(data_id) not in self.documents[dataset_name]:
+            raise KeyError(f"no document {data_id} in dataset {dataset_id}")
+        self.documents[dataset_name][str(data_id)] = data
+        return {"status": "completed", "data_id": str(data_id)}
 
     async def search(self, query_text, query_type=None, datasets=None, top_k=10, only_context=False, **kwargs):
         self.search_calls.append({"query_text": query_text, "query_type": query_type, "datasets": datasets, "top_k": top_k, "only_context": only_context})
         words = {word.strip("?.!,").lower() for word in query_text.split() if len(word) > 3}
+        graph = self.graph
         hits = []
-        for dataset in datasets or list(self.graph):
-            for text in self.graph.get(dataset, []):
-                if words & {word.strip("?.!,:").lower() for word in text.split()}:
+        for dataset in datasets or list(graph):
+            for text in graph.get(dataset, []):
+                if words & {word.strip("?.!,:-").lower() for word in text.split()}:
                     hits.append({"search_result": [text], "dataset_name": dataset})
         return hits[:top_k]
 
     async def forget(self, everything=False, **kwargs):
-        self.sessions.clear()
-        self.graph.clear()
+        self.loose.clear()
+        self.documents.clear()
 
 
 class FakeJev:
     """Controllable Jev: set .memory / .tool to the JSON the model should return, or .fail to raise.
 
-    ``.memory`` answers both memory calls (retrieval before the answer, storage after it);
-    each call reads only its own key. For storage, set ``"memory"`` to the distilled text
-    Jev should return; by default it is the user's message. ``calls`` records kind "retrieve", "store", or "tool".
+    ``.memory`` answers the retrieval gate (``{"should_retrieve": ...}``); ``calls`` records
+    kind "retrieve" or "tool". Jev makes no storage decisions.
     """
 
     def __init__(self):
-        self.memory = {"should_store": False, "should_retrieve": False}
+        self.memory = {"should_retrieve": False}
         self.tool = {"requires_approval": False, "reason": ""}
         self.fail = False
         self.raw = None
@@ -181,27 +199,13 @@ class FakeJev:
         import json
 
         prompt = messages[0]["content"]
-        if "tool calls" in prompt:
-            kind = "tool"
-        elif "memory curator" in prompt:
-            kind = "store"
-        else:
-            kind = "retrieve"
+        kind = "tool" if "tool calls" in prompt else "retrieve"
         self.calls.append({"kind": kind, "user": messages[-1]["content"]})
         if self.fail:
             raise TimeoutError("jev endpoint timed out")
         if self.raw is not None:
             return self.raw
-        if kind == "tool":
-            return json.dumps(self.tool)
-        if kind == "store":
-            answer = dict(self.memory)
-            if answer.get("should_store") and "memory" not in answer:
-                # Default distilled memory: the user's own message, never the assistant reply.
-                user_line = messages[-1]["content"].split("\n", 1)[0]
-                answer["memory"] = user_line.removeprefix("User message: ").strip()
-            return json.dumps(answer)
-        return json.dumps(self.memory)
+        return json.dumps(self.tool if kind == "tool" else self.memory)
 
 
 @pytest.fixture(autouse=True)
@@ -274,3 +278,46 @@ def stub_primary_llm(monkeypatch):
     llm = _StubLLM()
     monkeypatch.setattr("src.harness.graph.get_primary_llm", lambda **kwargs: (llm, 128000))
     return llm
+
+
+class FakeDistiller:
+    """Stand-in for the secondary LLM that distills a session's facts during consolidation.
+
+    By default each new ``User:`` line in the transcript becomes a fact (appended to the
+    recorded facts). Set ``.facts`` to return a fixed list, ``.raw`` for raw model output,
+    or ``.fail`` to raise. ``prompts`` records the human message of every call.
+    """
+
+    def __init__(self):
+        self.facts = None
+        self.raw = None
+        self.fail = False
+        self.prompts = []
+
+    def invoke(self, messages):
+        import json
+
+        from langchain_core.messages import AIMessage
+
+        prompt = str(messages[-1].content)
+        self.prompts.append(prompt)
+        if self.fail:
+            raise TimeoutError("secondary LLM timed out")
+        if self.raw is not None:
+            return AIMessage(content=self.raw)
+        if self.facts is not None:
+            return AIMessage(content=json.dumps({"facts": list(self.facts)}))
+        recorded = json.loads(prompt.split("\n", 1)[0].removeprefix("Recorded facts: "))
+        transcript = prompt.rsplit("Transcript:\n", 1)[-1]
+        new = [line.removeprefix("User: ").strip() for line in transcript.splitlines() if line.startswith("User: ")]
+        return AIMessage(content=json.dumps({"facts": recorded + [fact for fact in new if fact not in recorded]}))
+
+
+@pytest.fixture
+def fake_distiller(monkeypatch):
+    from types import SimpleNamespace
+
+    distiller = FakeDistiller()
+    route = SimpleNamespace(available=True, llm=distiller, selector=SimpleNamespace(provider="openai", model_name="fake-secondary"))
+    monkeypatch.setattr("src.memory.job_handlers._resolve_secondary_route", lambda payload: route)
+    return distiller

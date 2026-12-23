@@ -20,7 +20,7 @@ from src.memory.types import (
 
 
 def test_memory_literals_reflect_cognee_architecture():
-    assert set(get_args(MemoryJobType)) == {"summary_generation", "cognee_ingest", "memory_session_write", "memory_session_merge"}
+    assert set(get_args(MemoryJobType)) == {"summary_generation", "cognee_ingest", "memory_session_merge"}
     assert set(get_args(MemoryKind)) == {"short_term", "summary", "long_term"}
 
 

@@ -10,7 +10,6 @@ from typing import Any, Dict, List, Mapping, Optional, Protocol
 ALL_MEMORY_JOB_TYPES = (
     "summary_generation",
     "cognee_ingest",
-    "memory_session_write",
     "memory_session_merge",
 )
 
@@ -329,104 +328,40 @@ class CogneeIngestJobHandler:
         )
 
 
-@dataclass(frozen=True)
-class MemorySessionWriteJobHandler:
-    """Adds a worth-storing turn to the conversation's cognee session, then schedules the idle merge."""
-
-    job_type: str = "memory_session_write"
-
-    def handle(self, job: Mapping[str, Any], payload: Mapping[str, Any]) -> JobHandlerResult:
-        from src.memory.cognee_memory import CogneeUnavailableError, get_cognee_memory
-        from src.memory.events import log_memory_event
-        from src.memory.jobs import SQLiteMemoryJobQueue, build_memory_session_merge_job_spec
-
-        ids = _session_ids(payload)
-        text = str(payload.get("text") or "").strip()
-        if ids is None or not text:
-            return _cognee_failure(self.job_type, "Payload must include session_id and text", retryable=False)
-        user_id, session_id = ids
-        memory = get_cognee_memory()
-        started = time.monotonic()
-        try:
-            memory.remember_in_session(text, user_id=user_id, session_id=session_id)
-        except CogneeUnavailableError as exc:
-            log_memory_event("memory.session.write", user_id=user_id, session_id=session_id, success=False, error_category="CogneeUnavailableError")
-            return _cognee_failure(self.job_type, str(exc), retryable=False)
-        except Exception as exc:
-            log_memory_event(
-                "memory.session.write",
-                level=logging.WARNING,
-                user_id=user_id,
-                session_id=session_id,
-                success=False,
-                error_category=type(exc).__name__,
-                latency_ms=int((time.monotonic() - started) * 1000),
-            )
-            return _cognee_failure(self.job_type, f"cognee session write failed: {type(exc).__name__}", retryable=True)
-        log_memory_event(
-            "memory.session.write",
-            user_id=user_id,
-            session_id=session_id,
-            success=True,
-            latency_ms=int((time.monotonic() - started) * 1000),
-        )
-
-        due = _utcnow() + timedelta(minutes=memory.config.session_idle_timeout_minutes)
-        merge = SQLiteMemoryJobQueue().enqueue_spec(
-            build_memory_session_merge_job_spec(user_id=user_id, session_id=session_id, run_at=due)
-        )
-        return JobHandlerResult(
-            success=True,
-            result={
-                "handler": self.job_type,
-                "job_type": self.job_type,
-                "processed": True,
-                "merge_job_id": merge.job_id,
-                "merge_due_at": due.strftime("%Y-%m-%d %H:%M:%S"),
-            },
-        )
-
-
-def _session_activity(user_id: str, session_id: str) -> Dict[str, Any]:
-    """Latest conversation activity, stored-write count, and how many writes were already merged."""
+def _session_last_turn(session_id: str) -> Optional[datetime]:
     from src.db import get_connection
 
     conn = get_connection()
     try:
-        last_turn = conn.execute("SELECT MAX(created_at) FROM raw_turns WHERE session_id = ?", (session_id,)).fetchone()[0]
-        write_count = conn.execute(
-            """
-            SELECT COUNT(*) FROM memory_jobs
-            WHERE job_type = 'memory_session_write' AND status = 'SUCCEEDED'
-              AND session_id = ? AND json_extract(payload_json, '$.user_id') = ?
-            """,
-            (session_id, user_id),
-        ).fetchone()[0]
-        merged_count = conn.execute(
-            """
-            SELECT MAX(json_extract(result_json, '$.merged_write_count')) FROM memory_jobs
-            WHERE job_type = 'memory_session_merge' AND status = 'SUCCEEDED'
-              AND session_id = ? AND json_extract(payload_json, '$.user_id') = ?
-            """,
-            (session_id, user_id),
-        ).fetchone()[0]
+        value = conn.execute("SELECT MAX(created_at) FROM raw_turns WHERE session_id = ?", (session_id,)).fetchone()[0]
     finally:
         conn.close()
-    return {
-        "last_turn": _parse_ts(last_turn),
-        "write_count": int(write_count or 0),
-        "merged_count": int(merged_count or 0),
-    }
+    return _parse_ts(value)
 
 
 @dataclass(frozen=True)
 class MemorySessionMergeJobHandler:
-    """Merges an idle session's cognee cache into the main graph, at most once per batch of writes."""
+    """Consolidates an idle (or explicitly saved) chat session into long-term memory.
+
+    New raw_turns since the session's watermark are filtered, distilled into the
+    session's complete fact list by the secondary LLM, and written to cognee in a
+    single call (create, then update in place). See src/memory/consolidation.py.
+    """
 
     job_type: str = "memory_session_merge"
 
     def handle(self, job: Mapping[str, Any], payload: Mapping[str, Any]) -> JobHandlerResult:
-        from src.memory.cognee_memory import CogneeMergeError, CogneeUnavailableError, get_cognee_memory
+        from src.memory.cognee_memory import CogneeUnavailableError, CogneeWriteError, get_cognee_memory
+        from src.memory.consolidation import (
+            GRAPH_EXTRACTION_PROMPT,
+            FactsParseError,
+            SessionConsolidationRepository,
+            distill_session_facts,
+            filter_transcript,
+            render_facts_document,
+            session_document_id,
+            take_within_budget,
+        )
         from src.memory.events import log_memory_event
         from src.memory.jobs import SQLiteMemoryJobQueue, build_memory_session_merge_job_spec
 
@@ -435,64 +370,123 @@ class MemorySessionMergeJobHandler:
             return _cognee_failure(self.job_type, "Payload must include session_id", retryable=False)
         user_id, session_id = ids
         memory = get_cognee_memory()
-        timeout = timedelta(minutes=memory.config.session_idle_timeout_minutes)
-        now = _utcnow()
-        activity = _session_activity(user_id, session_id)
-
         base = {"handler": self.job_type, "job_type": self.job_type, "processed": True}
-        last_turn = activity["last_turn"]
-        if not payload.get("force") and last_turn is not None and now - last_turn < timeout:
-            # The conversation resumed; push the merge to the end of the new quiet period.
-            next_run = last_turn + timeout
-            rescheduled = SQLiteMemoryJobQueue().enqueue_spec(
-                build_memory_session_merge_job_spec(user_id=user_id, session_id=session_id, run_at=next_run)
-            )
-            return JobHandlerResult(success=True, result={**base, "deferred": True, "next_merge_job_id": rescheduled.job_id})
+        models = payload.get("models") if isinstance(payload.get("models"), Mapping) else None
 
-        # Successful write jobs only ever increase, so a count is a race-free high-water mark.
-        write_count, merged_count = activity["write_count"], activity["merged_count"]
-        if write_count <= merged_count:
-            # Duplicate idle event, or nothing new was stored since the last merge.
+        if not payload.get("force"):
+            timeout = timedelta(minutes=memory.config.session_idle_timeout_minutes)
+            last_turn = _session_last_turn(session_id)
+            if last_turn is not None and _utcnow() - last_turn < timeout:
+                # The conversation resumed; push consolidation to the end of the new quiet period.
+                rescheduled = SQLiteMemoryJobQueue().enqueue_spec(
+                    build_memory_session_merge_job_spec(
+                        user_id=user_id, session_id=session_id, run_at=last_turn + timeout, models=models
+                    )
+                )
+                return JobHandlerResult(success=True, result={**base, "deferred": True, "next_merge_job_id": rescheduled.job_id})
+
+        repository = SessionConsolidationRepository()
+        state = repository.get(user_id, session_id)
+        pending = repository.new_turns(session_id, state.last_turn_rowid)
+        if not pending:
+            # Duplicate idle event, or nothing new was said since the last consolidation.
             return JobHandlerResult(success=True, result={**base, "skipped": "nothing_to_merge"})
 
+        batch = take_within_budget(pending)
+        more_pending = len(batch) < len(pending)
+        watermark = batch[-1].rowid
+        new_turns = filter_transcript(batch)
+        result = {**base, "turns_processed": len(batch), "more_pending": more_pending}
+
+        def advance(**extra: Any) -> JobHandlerResult:
+            state.last_turn_rowid = watermark
+            repository.save(state)
+            if more_pending:
+                SQLiteMemoryJobQueue().enqueue_spec(
+                    build_memory_session_merge_job_spec(
+                        user_id=user_id,
+                        session_id=session_id,
+                        run_at=_utcnow(),
+                        force=True,
+                        models=models,
+                        after_turn_rowid=watermark,
+                    )
+                )
+            return JobHandlerResult(success=True, result={**result, **extra})
+
+        if not any(turn.sender == "user" for turn in new_turns):
+            return advance(skipped="no_user_turns")
+
+        # The secondary LLM distills facts: the chat's selection when the payload carries one, else the default.
+        route = _resolve_secondary_route(payload)
+        if not getattr(route, "available", False) or getattr(route, "llm", None) is None:
+            return _cognee_failure(self.job_type, "Secondary LLM unavailable for consolidation", retryable=True)
+
         started = time.monotonic()
+        context = filter_transcript(repository.context_turns(session_id, state.last_turn_rowid))
+        known = repository.known_facts(user_id, session_id)
         try:
-            outcome = memory.merge_session(user_id=user_id, session_id=session_id)
+            facts = distill_session_facts(route.llm, state.facts, context, new_turns, known)
+        except FactsParseError as exc:
+            log_memory_event("memory.consolidate", level=logging.WARNING, user_id=user_id, session_id=session_id, success=False, error_category="FactsParseError")
+            return _cognee_failure(self.job_type, f"distillation returned invalid output: {exc}", retryable=True)
+        except Exception as exc:
+            log_memory_event("memory.consolidate", level=logging.WARNING, user_id=user_id, session_id=session_id, success=False, error_category=type(exc).__name__)
+            return _cognee_failure(self.job_type, f"distillation failed: {type(exc).__name__}", retryable=True)
+
+        if not facts:
+            # Nothing durable here. An existing document is left as is: an empty list is far
+            # more likely a weak distillation than the user retracting every earlier fact.
+            log_memory_event("memory.consolidate", user_id=user_id, session_id=session_id, success=True, outcome="no_facts")
+            return advance(outcome="no_facts", facts=len(state.facts))
+        if facts == state.facts:
+            log_memory_event("memory.consolidate", user_id=user_id, session_id=session_id, success=True, outcome="unchanged", facts=len(facts))
+            return advance(outcome="unchanged", facts=len(facts))
+
+        data_id = state.cognee_data_id or session_document_id(memory.dataset_for(user_id), user_id, session_id)
+        try:
+            dataset_id = memory.write_session_document(
+                render_facts_document(facts),
+                user_id=user_id,
+                data_id=data_id,
+                dataset_id=state.cognee_dataset_id,
+                custom_prompt=GRAPH_EXTRACTION_PROMPT,
+            )
         except CogneeUnavailableError as exc:
-            log_memory_event("memory.session.merge", user_id=user_id, session_id=session_id, success=False, error_category="CogneeUnavailableError")
+            log_memory_event("memory.consolidate", user_id=user_id, session_id=session_id, success=False, error_category="CogneeUnavailableError")
             return _cognee_failure(self.job_type, str(exc), retryable=False)
         except Exception as exc:
             log_memory_event(
-                "memory.session.merge",
+                "memory.consolidate",
                 level=logging.WARNING,
                 user_id=user_id,
                 session_id=session_id,
                 success=False,
                 error_category=type(exc).__name__,
-                retryable=True,
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
-            reason = "merge did not complete" if isinstance(exc, CogneeMergeError) else f"merge failed: {type(exc).__name__}"
+            reason = "cognee write did not complete" if isinstance(exc, CogneeWriteError) else f"cognee write failed: {type(exc).__name__}"
             return _cognee_failure(self.job_type, reason, retryable=True)
 
+        outcome = "updated" if state.cognee_dataset_id else "created"
+        state.facts = facts
+        state.cognee_data_id = data_id
+        state.cognee_dataset_id = dataset_id or state.cognee_dataset_id
         log_memory_event(
-            "memory.session.merge",
+            "memory.consolidate",
             user_id=user_id,
             session_id=session_id,
             success=True,
-            outcome=outcome.status,
+            outcome=outcome,
+            facts=len(facts),
             latency_ms=int((time.monotonic() - started) * 1000),
         )
-        return JobHandlerResult(
-            success=True,
-            result={**base, "merged": True, "outcome": outcome.status, "merged_write_count": write_count},
-        )
+        return advance(merged=True, outcome=outcome, facts=len(facts))
 
 
 def build_default_handler_registry() -> Dict[str, MemoryJobHandler]:
     return {
         "summary_generation": SummaryGenerationJobHandler(),
         "cognee_ingest": CogneeIngestJobHandler(),
-        "memory_session_write": MemorySessionWriteJobHandler(),
         "memory_session_merge": MemorySessionMergeJobHandler(),
     }

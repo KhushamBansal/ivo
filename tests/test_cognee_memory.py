@@ -17,7 +17,7 @@ from src.memory.cognee_memory import (
     prepare_cognee_environment,
 )
 from src.memory.config import CogneeMemoryConfig
-from src.memory.job_handlers import CogneeIngestJobHandler, MemorySessionMergeJobHandler, MemorySessionWriteJobHandler
+from src.memory.job_handlers import CogneeIngestJobHandler, MemorySessionMergeJobHandler
 from src.memory.jobs import build_cognee_ingest_job_spec, build_memory_session_merge_job_spec
 
 
@@ -38,6 +38,8 @@ def test_prepare_environment_sets_storage_defaults_without_overriding(tmp_path):
     assert env["SYSTEM_ROOT_DIRECTORY"] == str(tmp_path / "cg" / "system")
     assert env["DATA_ROOT_DIRECTORY"] == str(tmp_path / "cg" / "data")
     assert env["IMPROVE_AUTO_ENABLED"] == "false"
+    # The transcript lives in SQLite; cognee's session cache is switched off.
+    assert env["CACHING"] == "false"
     assert env["TELEMETRY_DISABLED"] == "0" and "TELEMETRY_DISABLED" not in applied
     # Model keys are applied through cognee.config, never copied into env vars.
     assert "LLM_API_KEY" not in env and "EMBEDDING_API_KEY" not in env
@@ -145,7 +147,7 @@ def test_disabled_memory_reports_reason_and_recall_is_empty():
     assert "disabled" in status["error"]
     assert recall.memories == [] and recall.available is False
     with pytest.raises(CogneeUnavailableError):
-        memory.remember_in_session("text", user_id="default_user", session_id="s1")
+        memory.write_session_document("fact", user_id="default_user", data_id="00000000-0000-0000-0000-000000000001")
 
 
 def test_permanent_writes_and_recall_use_main_dataset_and_summaries(fake_cognee):
@@ -154,7 +156,7 @@ def test_permanent_writes_and_recall_use_main_dataset_and_summaries(fake_cognee)
 
     result = memory.recall("does the user prefer coffee?")
 
-    assert fake_cognee.remember_calls == [{"dataset_name": "ivo_memory", "session_id": None, "self_improvement": False}]
+    assert fake_cognee.remember_calls == [{"dataset_name": "ivo_memory", "self_improvement": False, "custom_prompt": None}]
     assert [item.content for item in result.memories] == ["Fact about the user: prefers tea over coffee"]
     call = fake_cognee.search_calls[-1]
     assert call["query_type"] == "SUMMARIES"
@@ -230,17 +232,14 @@ def test_ingest_handler_writes_permanent_memory(temp_db, fake_cognee):
 
     assert result.success
     assert fake_cognee.graph["ivo_memory"] == ["fact one", "fact two"]
-    assert fake_cognee.sessions == {}
 
 
 def test_handlers_fail_fast_without_retry_when_cognee_unavailable(temp_db):
     ingest = CogneeIngestJobHandler().handle(job={}, payload={"schema_version": 1, "documents": ["fact"]})
-    write = MemorySessionWriteJobHandler().handle(job={}, payload={"schema_version": 1, "session_id": "s1", "text": "fact"})
     invalid = CogneeIngestJobHandler().handle(job={}, payload={"schema_version": 1, "documents": [{"text": "old shape"}]})
     missing = MemorySessionMergeJobHandler().handle(job={}, payload={"schema_version": 1})
 
     assert (ingest.success, ingest.retryable) == (False, False)
-    assert (write.success, write.retryable) == (False, False)
     assert (invalid.success, invalid.retryable) == (False, False)
     assert (missing.success, missing.retryable) == (False, False)
 
@@ -363,7 +362,7 @@ def test_graph_snapshot_of_a_fresh_or_reset_store_is_empty_not_an_error(fake_cog
     assert get_cognee_memory().graph_snapshot()["nodes"] == []
 
 
-def test_forget_all_removes_the_local_stores_including_session_vectors(fake_cognee, tmp_path):
+def test_forget_all_removes_the_local_stores_including_leftover_session_vectors(fake_cognee, tmp_path):
     from src.memory.cognee_memory import resolve_data_dir
 
     data_dir = resolve_data_dir(get_cognee_memory().config)
@@ -375,7 +374,7 @@ def test_forget_all_removes_the_local_stores_including_session_vectors(fake_cogn
     get_cognee_memory().forget_all()
 
     assert not (data_dir / "system").exists() and not (data_dir / "data").exists()
-    assert fake_cognee.graph == {} and fake_cognee.sessions == {}
+    assert fake_cognee.graph == {}
 
 
 def test_graph_endpoint_bounds_max_nodes_and_reports_unavailable(fake_cognee, monkeypatch):
@@ -416,3 +415,27 @@ def test_graph_extraction_schema_requires_edges_but_parsing_stays_lenient():
     assert sent_schema["required"].count("edges") == 1 and "nodes" in sent_schema["required"]
     # What cognee accepts back is unchanged.
     assert KnowledgeGraph.model_validate({"nodes": []}).edges == []
+
+
+def test_session_document_is_created_under_its_pinned_id_then_updated_in_place(fake_cognee):
+    memory = get_cognee_memory()
+    data_id = "00000000-0000-0000-0000-0000000000aa"
+
+    dataset_id = memory.write_session_document("v1 facts", user_id=None, data_id=data_id, custom_prompt="PROMPT")
+    again = memory.write_session_document("v2 facts", user_id=None, data_id=data_id, dataset_id=dataset_id, custom_prompt="PROMPT")
+
+    assert dataset_id == again == fake_cognee.dataset_id_for("ivo_memory")
+    assert fake_cognee.documents == {"ivo_memory": {data_id: "v2 facts"}}
+    assert fake_cognee.remember_calls == [{"dataset_name": "ivo_memory", "self_improvement": False, "custom_prompt": "PROMPT"}]
+    assert fake_cognee.update_calls == [{"data_id": data_id, "dataset_id": dataset_id, "custom_prompt": "PROMPT"}]
+
+
+def test_session_document_write_errors_are_raised_for_retry(fake_cognee):
+    from src.memory.cognee_memory import CogneeWriteError
+
+    fake_cognee.remember_result = fake_cognee.RememberResult(dataset_id=None, status="errored", error="extraction failed")
+
+    with pytest.raises(CogneeWriteError):
+        get_cognee_memory().write_session_document("facts", user_id=None, data_id="00000000-0000-0000-0000-0000000000bb")
+    with pytest.raises(ValueError):
+        get_cognee_memory().write_session_document("  ", user_id=None, data_id="00000000-0000-0000-0000-0000000000bb")

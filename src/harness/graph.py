@@ -29,7 +29,7 @@ from src.personal_os.checkpointing import restore_checkpoint_state, save_checkpo
 from src.harness.models import get_primary_llm
 from src.harness.llm_router import normalize_model_name, normalize_provider, resolve_primary_llm
 from src.harness.message_text import message_text
-from src.memory.jobs import enqueue_post_turn_memory_jobs, extract_latest_turn, is_turn_eligible_for_memory_enqueue
+from src.memory.jobs import enqueue_post_turn_memory_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -373,17 +373,13 @@ def _error_category(error: Optional[str]) -> Optional[str]:
 # Per-turn state that must survive a HITL pause. It is saved in the approval's
 # checkpoint and restored on resume.
 # - memory_state: retrieval routing, so Jev's retrieval call and the cognee recall
-#   are not repeated, plus the original request text, so the post-answer storage
-#   decision and the stored turn use it rather than a chat approval reply ("yes").
-#   The storage decision itself is not saved: Jev makes it once, after the final
-#   answer, in node_consolidate of the resumed run.
+#   are not repeated.
 # - model_selection: the provider/model the user chose for the turn.
 _TURN_MEMORY_STATE_KEYS = (
     "user_id",
     "memory_retrieval_decision",
     "retrieval_triggered",
     "retrieved_memories",
-    "memory_turn_user_text",
 )
 _MODEL_SELECTION_KEYS = ("provider", "model_name", "secondary_provider", "secondary_model_name")
 
@@ -393,10 +389,8 @@ def _pick(source: Dict[str, Any], keys) -> Dict[str, Any]:
 
 
 def _paused_turn_state(state: Dict[str, Any]) -> Dict[str, Any]:
-    memory_state = _pick(state, _TURN_MEMORY_STATE_KEYS)
-    memory_state.setdefault("memory_turn_user_text", _last_user_text(state.get("messages") or []) or None)
     return {
-        "memory_state": {key: value for key, value in memory_state.items() if value is not None},
+        "memory_state": _pick(state, _TURN_MEMORY_STATE_KEYS),
         "model_selection": _pick(state, _MODEL_SELECTION_KEYS),
     }
 
@@ -424,7 +418,6 @@ def _resumed_memory_route(state: AgentState, messages: List[BaseMessage]) -> dic
         "messages": _replace_messages(messages),
         "retrieval_triggered": bool(state.get("retrieval_triggered")),
         "retrieved_memories": retrieved,
-        "memory_storage_decision": None,
         "memory_retrieval_decision": state.get("memory_retrieval_decision"),
     }
     if not retrieved:
@@ -444,9 +437,9 @@ def _resumed_memory_route(state: AgentState, messages: List[BaseMessage]) -> dic
 def node_memory_router(state: AgentState) -> dict:
     """Node: asks Jev whether long-term memory could help, and injects main-graph memory when it could.
 
-    Only retrieval is decided here. Whether to store the turn is decided after
-    the answer, in node_consolidate. Short-term context (trimming + summaries)
-    is handled earlier by manage_memory and is never replaced by cognee.
+    Only retrieval is decided here; storage happens later, when the idle session's
+    raw transcript is consolidated. Short-term context (trimming + summaries) is
+    handled earlier by manage_memory and is never replaced by cognee.
     """
     messages = list(state.get("messages", []))
     session_id = state.get("session_id", "default_session")
@@ -455,7 +448,6 @@ def node_memory_router(state: AgentState) -> dict:
         "messages": _replace_messages(messages),
         "retrieval_triggered": False,
         "retrieved_memories": [],
-        "memory_storage_decision": None,
         "memory_retrieval_decision": None,
     }
 
@@ -1020,47 +1012,18 @@ def node_tools(state: AgentState) -> dict:
         result["loop_events"] = hitl_pause.get("loop_events") or events
     return result
 
-def _post_turn_storage_decision(state: AgentState) -> Optional[Dict[str, Any]]:
-    """Ask Jev whether the completed turn (user message + final answer) is worth storing.
-
-    No call for turns that cannot be stored anyway (HITL-paused, rejected,
-    incomplete) or when cognee storage is disabled.
-    """
-    if not is_turn_eligible_for_memory_enqueue(state):
-        return None
-    config = get_cognee_memory().config
-    if not (config.enabled and config.storage_enabled):
-        return None
-    user_text, assistant_text = extract_latest_turn(state)
-    decision = get_jev_client().decide_storage(user_text or "", assistant_text or "")
-    log_memory_event(
-        "memory.store.decision",
-        decision=decision.should_store,
-        user_id=state.get("user_id") or config.user_id,
-        session_id=state.get("session_id", "default_session"),
-        source=decision.source,
-        latency_ms=decision.latency_ms,
-        error_category=decision.error_category,
-    )
-    return decision.to_state()
-
-
 def node_consolidate(state: AgentState) -> dict:
-    """Node: decides storage for the finished turn, then enqueues durable memory jobs without executing them."""
-    if state.get("approval_status") in ("PENDING", "REJECTED"):
-        return {"memory_job_ids": []}
+    """Node: schedules the session's long-term memory consolidation for when it goes idle.
 
+    No model runs here: the consolidation job later reads the raw transcript,
+    distills durable facts, and writes them to cognee (src/memory/consolidation.py).
+    """
     try:
-        storage_decision = _post_turn_storage_decision(state)
+        results = enqueue_post_turn_memory_jobs(state)
+        return {"memory_job_ids": [result.job_id for result in results]}
     except Exception:
-        logger.exception("Post-turn storage decision failed")
-        storage_decision = None
-    try:
-        results = enqueue_post_turn_memory_jobs({**state, "memory_storage_decision": storage_decision})
-        job_ids = [result.job_id for result in results]
-    except Exception:
-        job_ids = []
-    return {"memory_job_ids": job_ids, "memory_storage_decision": storage_decision}
+        logger.warning("Could not schedule memory consolidation", exc_info=True)
+        return {"memory_job_ids": []}
 
 def should_continue(state: AgentState) -> str:
     """Conditional Edge: Determines whether to loop tool execution, pause for HITL, or end turn."""

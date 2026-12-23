@@ -165,6 +165,7 @@ ALLOWED_DATA_TABLES = [
     "calendar_events", "emails", "whatsapp_messages", "telegram_messages",
     "audit_logs", "tool_calls", "tool_results",
     "memory_jobs", "dead_letter_jobs", "worker_heartbeats", "summary_blocks",
+    "memory_session_consolidations",
     "tool_schedules", "tool_schedule_runs"
 ]
 
@@ -251,6 +252,8 @@ def api_rename_session(session_id: str, req: RenameSessionRequest):
     cursor.execute("UPDATE raw_turns SET session_id = ? WHERE session_id = ?", (new_id, session_id))
     cursor.execute("UPDATE loop_events SET session_id = ? WHERE session_id = ?", (new_id, session_id))
     cursor.execute("UPDATE approval_requests SET session_id = ? WHERE session_id = ?", (new_id, session_id))
+    # Keep the chat's memory consolidation watermark, so its turns are not consolidated twice.
+    cursor.execute("UPDATE memory_session_consolidations SET session_id = ? WHERE session_id = ?", (new_id, session_id))
     conn.commit()
     conn.close()
     return {"status": "success", "old_session_id": session_id, "new_session_id": new_id}
@@ -549,7 +552,7 @@ def api_memory_graph(max_nodes: int = 300, include_documents: bool = False):
 
 @app.post("/api/memory/sessions/{session_id}/merge")
 def api_merge_memory_session(session_id: str):
-    """Recovery/ops: merge a session's cognee cache into the main graph now, without waiting for idle."""
+    """Save to memory now: consolidate the session's raw transcript into the main graph without waiting for idle."""
     if not session_id.strip():
         raise HTTPException(status_code=400, detail="session_id must be non-empty")
     memory = get_cognee_memory()

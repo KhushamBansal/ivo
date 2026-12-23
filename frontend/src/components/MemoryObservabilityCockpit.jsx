@@ -176,8 +176,8 @@ export default function MemoryObservabilityCockpit() {
               <Metric label="Jobs" value={health.queue?.total_jobs} />
               <Metric label="Dead Letters" value={health.queue?.dead_letter_count} />
               <Metric label="Active Workers" value={health.workers?.active_workers ?? health.workers?.active} />
-              <Metric label="Session Writes" value={pipeline.memory_session_write?.by_status?.SUCCEEDED} />
-              <Metric label="Merges Pending" value={pipeline.memory_session_merge?.by_status?.QUEUED} />
+              <Metric label="Sessions Consolidated" value={pipeline.consolidated_sessions?.count} />
+              <Metric label="Consolidations Pending" value={pipeline.memory_session_merge?.by_status?.QUEUED} />
             </div>
           </Panel>
 

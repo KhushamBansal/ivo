@@ -54,6 +54,7 @@ def run_db_migrations(db_path: Path):
         (8, "Add memory runtime tables: memory_jobs, dead_letter_jobs, worker_heartbeats, summary_blocks"),
         (9, "Add durable cron scheduler tables"),
         (10, "Re-ensure memory runtime tables (formerly memory_entities backfill)"),
+        (11, "Add memory_session_consolidations for raw-transcript session consolidation"),
     ]
 
     for ver, desc in migrations:
@@ -124,6 +125,10 @@ def run_db_migrations(db_path: Path):
                 create_scheduler_schema(conn)
             elif ver == 10:
                 # Formerly rebuilt the semantic entity index; long-term memory now lives in cognee.
+                from src.memory.schema import create_memory_schema
+
+                create_memory_schema(conn)
+            elif ver == 11:
                 from src.memory.schema import create_memory_schema
 
                 create_memory_schema(conn)

@@ -1,4 +1,5 @@
 ﻿import json
+from datetime import datetime
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -29,7 +30,18 @@ def _cognee_enabled(fake_cognee):
     return fake_cognee
 
 
-def _state(user_text="Remember that I prefer concise plans.", assistant_text="Got it.", should_store=True, memory=None):
+FIXED_NOW = datetime(2026, 10, 7, 12, 0, 0)
+
+
+@pytest.fixture(autouse=True)
+def _fixed_clock(monkeypatch):
+    import src.memory.jobs as jobs
+
+    real = jobs._utc_naive
+    monkeypatch.setattr(jobs, "_utc_naive", lambda value=None: real(value) if value is not None else FIXED_NOW)
+
+
+def _state(user_text="Remember that I prefer concise plans.", assistant_text="Got it.", approval_status="NONE"):
     return {
         "messages": [HumanMessage(content=user_text), AIMessage(content=assistant_text)],
         "session_id": "phase3a-session",
@@ -37,16 +49,7 @@ def _state(user_text="Remember that I prefer concise plans.", assistant_text="Go
         "model_name": "gpt-4o-mini",
         "secondary_provider": "anthropic",
         "secondary_model_name": "claude-3-5-haiku",
-        "retrieval_triggered": False,
-        "tools_used": [],
-        "loop_count": 1,
-        "approval_status": "NONE",
-        "token_count": 17,
-        "memory_storage_decision": {
-            "should_store": should_store,
-            "memory": (memory if memory is not None else f"The user said: {user_text}") if should_store else "",
-            "source": "jev",
-        },
+        "approval_status": approval_status,
     }
 
 
@@ -60,71 +63,46 @@ def test_canonical_json_is_deterministic_and_decodable():
     assert json.loads(encoded) == right
 
 
-def test_job_id_and_idempotency_key_are_deterministic():
+def test_job_id_and_idempotency_key_follow_the_due_time():
     spec_one = build_post_turn_memory_job_specs(_state())[0]
-    spec_two = build_post_turn_memory_job_specs(_state())[0]
+    spec_two = build_post_turn_memory_job_specs(_state(user_text="Something else"))[0]
 
+    # Turns in the same quiet period collapse into one consolidation job.
     assert spec_one.idempotency_key == spec_two.idempotency_key
     assert spec_one.job_id == spec_two.job_id
-    assert spec_one.idempotency_key.startswith("memq:v1:memory_session_write:")
-    assert spec_one.job_id.startswith("memjob_memory_session_write_")
-
-    # The key follows the stored memory text, not the assistant's wording.
-    assert build_post_turn_memory_job_specs(_state(assistant_text="Different answer."))[0].idempotency_key == spec_one.idempotency_key
-    changed = build_post_turn_memory_job_specs(_state(memory="The user prefers detailed plans."))[0]
-    assert changed.idempotency_key != spec_one.idempotency_key
+    assert spec_one.idempotency_key.startswith("memq:v1:memory_session_merge:")
+    assert spec_one.job_id.startswith("memjob_memory_session_merge_")
+    assert spec_one.available_at == "2026-10-07 12:30:00"
 
 
-def test_post_turn_emits_one_session_write_when_jev_says_store():
-    specs = build_post_turn_memory_job_specs(_state(user_text="I prefer tea.", memory="The user prefers tea."))
+def test_post_turn_schedules_consolidation_with_the_chats_models():
+    [spec] = build_post_turn_memory_job_specs(_state(user_text="I prefer tea."))
 
-    assert [spec.job_type for spec in specs] == ["memory_session_write"]
-    payload = specs[0].payload
+    assert spec.job_type == "memory_session_merge"
+    payload = spec.payload
     assert payload["schema_version"] == 1
-    assert payload["source"] == "graph.post_turn"
     assert payload["session_id"] == "phase3a-session"
     assert payload["user_id"] == "default_user"
-    # Only Jev's distilled memory is stored, never the transcript.
-    assert payload["text"] == "The user prefers tea."
+    assert payload["force"] is False
+    assert payload["models"] == {"secondary_provider": "anthropic", "secondary_model_name": "claude-3-5-haiku"}
+    # No transcript or memory text travels in the job; consolidation reads raw_turns.
+    assert "text" not in payload and "I prefer tea" not in json.dumps(payload)
 
 
-def test_post_turn_emits_nothing_when_jev_says_do_not_store():
-    assert build_post_turn_memory_job_specs(_state(should_store=False)) == []
-    assert build_post_turn_memory_job_specs({**_state(), "memory_storage_decision": None}) == []
-
-
-def test_assistant_suggestions_never_reach_the_stored_text():
-    state = _state(
-        user_text="I love to eat pizza.",
-        assistant_text="Try Jamie's Pizzeria or PizzaExpress at Elante Mall!",
-        memory="The user loves pizza.",
-    )
-
-    [spec] = build_post_turn_memory_job_specs(state)
-
-    assert spec.payload["text"] == "The user loves pizza."
-    assert "Elante" not in spec.payload["text"] and "Assistant:" not in spec.payload["text"]
-
-
-def test_should_store_without_memory_text_stores_nothing():
-    assert build_post_turn_memory_job_specs(_state(memory="  ")) == []
-
-
-def test_offline_fallback_replies_are_never_stored():
+def test_failed_replies_and_rejected_turns_still_schedule_consolidation():
     offline = _state(
-        user_text="I love to eat pizza.",
-        assistant_text="[Gemini/gemini-3.8-flash Primary LLM (Offline)]: Processed request -> 'I love to eat pizza.'\n\nModel call failed: 429",
+        user_text="My name is Khusham.",
+        assistant_text="[Gemini/gemini-3.8-flash Primary LLM (Offline)]: Processed request -> 'x'\n\nModel call failed: 429",
     )
 
-    assert build_post_turn_memory_job_specs(offline) == []
+    # The user's own statement may hold facts; the consolidation job filters the failed reply.
+    assert len(build_post_turn_memory_job_specs(offline)) == 1
+    assert len(build_post_turn_memory_job_specs(_state(approval_status="REJECTED"))) == 1
 
 
-def test_hitl_pause_and_rejected_turns_are_not_ingested():
-    paused = _state(assistant_text="[HUMAN APPROVAL REQUIRED] email_send")
-    rejected = {**_state(), "approval_status": "REJECTED"}
-
-    assert build_post_turn_memory_job_specs(paused) == []
-    assert build_post_turn_memory_job_specs(rejected) == []
+def test_paused_turns_and_turns_without_user_text_schedule_nothing():
+    assert build_post_turn_memory_job_specs(_state(approval_status="PENDING")) == []
+    assert build_post_turn_memory_job_specs({**_state(), "messages": [AIMessage(content="Hi")]}) == []
 
 
 def test_repository_enqueue_inserts_queued_job(temp_db):
@@ -140,7 +118,7 @@ def test_repository_enqueue_inserts_queued_job(temp_db):
     assert row["status"] == MEMORY_JOB_STATUS_QUEUED
     assert row["attempt_count"] == 0
     assert row["max_attempts"] == 5
-    assert row["job_type"] == "memory_session_write"
+    assert row["job_type"] == "memory_session_merge"
     assert json.loads(row["payload_json"]) == spec.payload
 
 

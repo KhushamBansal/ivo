@@ -1,5 +1,5 @@
 ﻿"""SQLite schema for the memory runtime: the durable job queue, worker
-heartbeats, and short-term summary blocks.
+heartbeats, short-term summary blocks, and per-session consolidation state.
 
 Long-term memory lives in cognee, not SQLite. The pre-cognee episodic,
 semantic, and procedural tables are no longer created; existing databases keep
@@ -14,6 +14,7 @@ MEMORY_TABLES = [
     "dead_letter_jobs",
     "worker_heartbeats",
     "summary_blocks",
+    "memory_session_consolidations",
 ]
 
 
@@ -106,5 +107,23 @@ def create_memory_schema(conn: Connection) -> None:
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_summary_blocks_session_sequence_unique ON summary_blocks(session_id, sequence_number);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_summary_blocks_session_created ON summary_blocks(session_id, created_at);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_summary_blocks_source_job ON summary_blocks(source_job_id);")
+
+    # One row per chat session: the facts distilled so far, the raw_turns rowid
+    # consolidated up to, and the session's cognee document (updated in place).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS memory_session_consolidations (
+            user_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            facts_json TEXT NOT NULL DEFAULT '[]',
+            last_turn_rowid INTEGER NOT NULL DEFAULT 0 CHECK (last_turn_rowid >= 0),
+            cognee_data_id TEXT,
+            cognee_dataset_id TEXT,
+            consolidated_at TEXT,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (user_id, session_id)
+        );
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_memory_session_consolidations_session ON memory_session_consolidations(session_id);")
 
     conn.commit()

@@ -103,7 +103,6 @@ def test_default_registry_uses_real_summary_and_cognee_handlers():
 
     assert isinstance(registry["summary_generation"], SummaryGenerationJobHandler)
     assert registry["cognee_ingest"].__class__.__name__ == "CogneeIngestJobHandler"
-    assert registry["memory_session_write"].__class__.__name__ == "MemorySessionWriteJobHandler"
     assert registry["memory_session_merge"].__class__.__name__ == "MemorySessionMergeJobHandler"
 
 

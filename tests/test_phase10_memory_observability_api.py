@@ -149,8 +149,8 @@ def test_fact_and_procedure_endpoints_queue_permanent_cognee_ingest(temp_db):
     documents = [json.loads(job["payload_json"])["documents"][0] for job in _jobs(temp_db, "cognee_ingest")]
     assert "Fact about the user (ui): User likes compact UI" in documents
     assert any("Use when: inbox" in doc for doc in documents)
-    # Explicit writes skip the session cache and Jev entirely.
-    assert _jobs(temp_db, "memory_session_write") == []
+    # Explicit writes go straight to cognee ingest; they never schedule a session consolidation.
+    assert _jobs(temp_db, "memory_session_merge") == []
 
 
 def test_memory_write_endpoints_validate_input(temp_db):

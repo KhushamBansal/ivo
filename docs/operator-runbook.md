@@ -115,7 +115,7 @@ curl http://localhost:8000/api/memory/observability/health
 curl http://localhost:8000/api/memory/observability/long-term
 ```
 
-Health summarizes schema, queue, workers, dead letters, and the cognee backend. `long-term` shows whether cognee is available, its dataset and search type, Jev status, and the status counts for `memory_session_write`, `memory_session_merge`, and `cognee_ingest` jobs.
+Health summarizes schema, queue, workers, dead letters, and the cognee backend. `long-term` shows whether cognee is available, its dataset and search type, Jev status, the status counts for `memory_session_merge` (consolidation) and `cognee_ingest` jobs, and how many sessions have been consolidated.
 
 ## Inspect Jobs
 
@@ -166,7 +166,7 @@ curl -X POST http://localhost:8000/api/memory/fact -H "Content-Type: application
 curl -X POST http://localhost:8000/api/memory/procedure -H "Content-Type: application/json" -d "{\"name\":\"Inbox digest\",\"description\":\"Summarize unread mail\",\"trigger_keywords\":\"inbox, digest\",\"execution_steps\":\"1. Fetch unread 2. Extract actions 3. Bullet them\"}"
 ```
 
-Both queue a `cognee_ingest` job that writes straight into the main graph, bypassing Jev and the session cache. The knowledge becomes searchable once the worker has processed it.
+Both queue a `cognee_ingest` job that writes straight into the main graph, bypassing session consolidation. The knowledge becomes searchable once the worker has processed it.
 
 ## View The Memory Graph
 
@@ -216,8 +216,8 @@ Copy-Item .agent .agent.backup -Recurse
 Expected behavior:
 
 - Chat remains available, without long-term context while recall fails.
-- `memory_session_write`, `memory_session_merge`, and `cognee_ingest` jobs retry, then dead-letter.
-- If Jev is down, decisions fall back (no storage; retrieval for non-trivial messages; no tool escalation).
+- `memory_session_merge` (consolidation) and `cognee_ingest` jobs retry, then dead-letter; the consolidation watermark only advances after a successful write.
+- If Jev is down, decisions fall back (retrieval for non-trivial messages; no tool escalation). Storage does not depend on Jev.
 - `summary_generation` jobs that need the secondary LLM retry or dead-letter.
 
 Recovery:

@@ -31,10 +31,9 @@ def _counts(db_path):
 def test_every_memory_job_type_has_a_real_handler():
     registry = build_default_handler_registry()
 
-    assert set(registry) == set(ALL_MEMORY_JOB_TYPES) == {"summary_generation", "cognee_ingest", "memory_session_write", "memory_session_merge"}
+    assert set(registry) == set(ALL_MEMORY_JOB_TYPES) == {"summary_generation", "cognee_ingest", "memory_session_merge"}
     assert registry["summary_generation"].__class__.__name__ == "SummaryGenerationJobHandler"
     assert registry["cognee_ingest"].__class__.__name__ == "CogneeIngestJobHandler"
-    assert registry["memory_session_write"].__class__.__name__ == "MemorySessionWriteJobHandler"
     assert registry["memory_session_merge"].__class__.__name__ == "MemorySessionMergeJobHandler"
 
 
@@ -63,16 +62,25 @@ def test_cognee_jobs_without_cognee_do_not_call_llms_or_write_tables(temp_db, mo
             "payload_json": json.dumps({"schema_version": 1, "documents": ["fact"]}),
         }
     )
-    write = router.dispatch(
+    missing_session = router.dispatch(
         {
             "id": "job-2",
+            "job_type": "memory_session_merge",
+            "payload_json": json.dumps({"schema_version": 1}),
+        }
+    )
+    retired = router.dispatch(
+        {
+            "id": "job-3",
             "job_type": "memory_session_write",
             "payload_json": json.dumps({"schema_version": 1, "session_id": "s1", "text": "fact"}),
         }
     )
 
     assert (ingest.success, ingest.retryable) == (False, False)
-    assert (write.success, write.retryable) == (False, False)
+    assert (missing_session.success, missing_session.retryable) == (False, False)
+    # The retired per-turn session write is no longer a job type.
+    assert retired.success is False and "Unknown memory job type" in retired.result["message"]
     assert _counts(temp_db) == before
 
 

@@ -26,7 +26,7 @@ Expected behavior:
 
 - Chat still works. Recall returns nothing, so no `[Retrieved Long-Term Memory]` block is injected.
 - Memory health reports `DEGRADED`, and `/api/memory/observability/long-term` shows `available: false` with the reason.
-- `memory_session_write`, `memory_session_merge`, and `cognee_ingest` jobs fail as non-retryable and go straight to dead letters, so they are not retried forever.
+- `memory_session_merge` (session consolidation) and `cognee_ingest` jobs fail as non-retryable and go straight to dead letters, so they are not retried forever. The consolidation watermark does not advance, so a later "Save to memory now" picks the turns up again.
 
 Recovery:
 
@@ -63,8 +63,8 @@ Recovery:
 
 Expected behavior:
 
-- Chat still works. `memory.store.decision` and `memory.retrieve.decision` logs show `source: fallback` with an `error_category`.
-- Fallback decisions: nothing is stored from chat, retrieval runs for every non-trivial message, and tool calls follow policy alone (no escalation).
+- Chat still works. `memory.retrieve.decision` logs show `source: fallback` with an `error_category`.
+- Fallback decisions: retrieval runs for every non-trivial message, and tool calls follow policy alone (no escalation). Storage is unaffected: consolidation does not use Jev.
 
 Recovery:
 
@@ -93,13 +93,13 @@ Recovery:
 
 ## Knowledge Not Showing Up In Recall
 
-Chat knowledge is searchable only after its session merges into the main graph, which happens once the conversation has been idle for `SESSION_IDLE_TIMEOUT` minutes. Only messages Jev marked `should_store` are written at all.
+Chat knowledge is searchable only after its session is consolidated into the main graph, which happens once the conversation has been idle for `SESSION_IDLE_TIMEOUT` minutes (or right away with "Save to memory now"). Consolidation keeps only durable facts about the user, so small talk, questions, and the assistant's suggestions are never stored.
 
 Recovery:
 
-1. Check that the `cognee_ingest` job for the turn `SUCCEEDED`.
-1a. If there is no `memory_session_write` job for the turn, Jev decided not to store it (see `memory.store.decision` logs).
-2. Check that a later `memory_session_merge` job `SUCCEEDED` with `merged: true`; if it was deferred, the conversation is still active. To merge now, `POST /api/memory/sessions/<session_id>/merge`.
+1. For explicit writes (`/api/memory/fact`, backfill), check that the `cognee_ingest` job `SUCCEEDED`.
+2. For chat, check the session's latest `memory_session_merge` job: `deferred` means the conversation is still active; `outcome: created`/`updated` means facts were written; `no_facts`/`unchanged` means the distillation found nothing new worth keeping. To consolidate now, `POST /api/memory/sessions/<session_id>/merge`.
+2a. The Data Inspector's `memory_session_consolidations` table shows each session's distilled fact list and watermark.
 3. Run a retrieval trace with the same query. Try `search_type: "CHUNKS"` to separate graph-extraction problems from storage problems.
 
 ## Secondary Outage

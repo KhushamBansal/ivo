@@ -6,7 +6,7 @@ The assistant has two kinds of memory, and they never substitute for each other:
 |---|---|---|
 | What | The current conversation | Durable knowledge about the user |
 | Where | Raw turns + immutable summary blocks in SQLite | One cognee knowledge graph |
-| Managed by | Existing trimming and summarization (`manage_memory`) | Jev decisions + cognee |
+| Managed by | Existing trimming and summarization (`manage_memory`) | Jev retrieval gate + session consolidation + cognee |
 | Seen by the primary LLM | Always, within the context budget | Only when Jev says retrieval is needed |
 
 Long-term memory used to be three separate stores (semantic facts, structured episodes, procedural skills) with their own extractors, dedup, consolidation, retrievers, and rankers. All of that is gone. Facts, episodes, and procedures are now just kinds of knowledge inside one cognee graph.
@@ -14,9 +14,10 @@ Long-term memory used to be three separate stores (semantic facts, structured ep
 ## Components
 
 - **Primary agent LLM**: unchanged. Reasons, plans, selects tools, and writes every user-facing answer.
-- **Jev** (`src/memory/jev.py`): a small decision/routing model behind an OpenAI-compatible endpoint. It answers yes/no questions only. It is not an agent: it never selects tools, never writes memory itself, and can never approve anything.
+- **Jev** (`src/memory/jev.py`): a small decision/routing model behind an OpenAI-compatible endpoint. For memory it is only the **retrieval gate**; it also reviews medium-risk tool calls. It is not an agent: it never selects tools, never writes memory, and can never approve anything.
+- **Session consolidation** (`src/memory/consolidation.py`, `memory_session_merge` job): turns an idle chat's raw transcript into durable facts about the user and stores them in cognee.
 - **cognee** (`src/memory/cognee_memory.py`): the single long-term memory backend. No other module imports cognee.
-- **Secondary LLM**: still used only by the `summary_generation` worker job for short-term summaries.
+- **Secondary LLM**: runs the background jobs: short-term summaries (`summary_generation`) and fact distillation during consolidation.
 
 ## Model Provider (`AI_PROVIDER`)
 
@@ -41,26 +42,24 @@ One setting picks the provider for the whole app: `AI_PROVIDER=openai` (default)
 ```text
 User query
    │
-ingest ─────────── log raw turn
+ingest ─────────── log raw turn (SQLite raw_turns)
    │
 manage_memory ──── existing trimming + summary blocks (short-term context)
    │
-memory_router ──── Jev call 1: {should_retrieve}   (before the answer, high recall)
-   │                 └─ should_retrieve → cognee recall over the MAIN graph
-   │                                       → "[Retrieved Long-Term Memory]" block
+memory_router ──── Jev: {should_retrieve}   (high recall)
+   │                 └─ true → cognee recall over the MAIN graph → "[Retrieved Long-Term Memory]" block
 agent ──────────── primary LLM
    │
 hitl_check / tools ── policy + HITL (Jev may escalate medium-risk calls, never de-escalate)
    │
-consolidate ────── Jev call 2: {should_store}   (after the answer: user message + final reply)
-                     └─ should_store → queue memory_session_write of Jev's distilled "memory" text
+consolidate ────── schedule memory_session_merge for when the chat goes idle (no model call)
 ```
 
-### Jev memory decisions
+Nothing is stored on the chat path. The full conversation is already in `raw_turns`; long-term memory is written later, from that transcript, by session consolidation.
 
-Jev makes two separate calls per completed turn, each with its own prompt and one-key JSON answer.
+### Jev retrieval gate
 
-**Retrieval** (`JevClient.decide_retrieval(query, previous_assistant_reply)`, in `node_memory_router`, before the primary agent runs):
+`node_memory_router` calls `JevClient.decide_retrieval(query, previous_assistant_reply)` once per user message:
 
 ```json
 {"should_retrieve": true}
@@ -68,51 +67,53 @@ Jev makes two separate calls per completed turn, each with its own prompt and on
 
 The prompt is tuned for high recall: answer true whenever long-term memory about the user could help answer, personalize, or disambiguate the reply, and true when unsure. Only messages that clearly cannot depend on the user (general knowledge, definitions, arithmetic, unrelated world facts) are false. An unneeded search costs little; a missed memory gives a wrong or generic answer.
 
-**Storage** (`JevClient.decide_storage(user_message, assistant_reply)`, in `node_consolidate`, after the primary agent's final answer):
-
-```json
-{"should_store": true, "memory": "The user's name is Khusham. Khusham's friend Taylor lives in Chandigarh."}
-```
-
-Only the `memory` text is stored, never the "User: … Assistant: …" transcript. Jev writes one to three third-person sentences about the user: what they stated about themselves, or what the assistant confirmed it completed for them. The assistant's suggestions, recommendations, and general information (places, products, restaurants, facts about a city) are left out unless the user chose one or an action completed with it. So "I love to eat pizza" followed by a list of pizzerias stores "The user loves pizza.", not the pizzerias, which would otherwise become graph entities that look like facts about the user. `should_store = true` with empty `memory` is rejected as invalid output.
-
-- Greetings, acknowledgements, and bare arithmetic are answered by rule (`src/memory/retrieval_gate.py`) with no model call: retrieve = false, store = false.
-- A turn whose reply is the offline fallback (`[<Provider>/<model> Primary LLM (Offline)]: …`, produced when the model call fails) is never stored and Jev is not asked.
-- The storage call is skipped for turns that cannot be stored: HITL-paused, rejected, or without a final reply.
-- `MEMORY_RETRIEVAL_ENABLED=false` skips the retrieval call; `MEMORY_STORAGE_ENABLED=false` skips the storage call. With `COGNEE_ENABLED=false`, Jev is not called for memory at all.
+- Greetings, acknowledgements, and bare arithmetic are answered by rule (`src/memory/retrieval_gate.py`) with no model call.
+- `MEMORY_RETRIEVAL_ENABLED=false` or `COGNEE_ENABLED=false` skip the call.
 - Output is validated with a strict schema (`StrictBool`); fenced JSON is accepted, anything else is rejected.
-- **Fallback** when Jev is not configured, times out, errors, or returns invalid output: `should_retrieve = true` (retrieval is read-only, so failing open is safe) and `should_store = false` (never store unvetted content).
+- **Fallback** when Jev is not configured, times out, errors, or returns invalid output: `should_retrieve = true` (retrieval is read-only, so failing open is safe).
 
-Both decisions are kept in graph state (`memory_retrieval_decision`, `memory_storage_decision`), separate from tool execution state.
+The decision is kept in graph state (`memory_retrieval_decision`), separate from tool execution state.
 
-When a turn pauses for HITL approval, its retrieval routing (`user_id`, `memory_retrieval_decision`, `retrieval_triggered`, `retrieved_memories`) and the original request text (`memory_turn_user_text`) are saved under `memory_state` in the approval's `checkpoints` row, with the turn's provider/model selection under `model_selection`. The saved request text is what the storage decision and the stored turn use, so approving by replying "yes" in chat stores the original request, not "yes". Approving or rejecting restores it into the resumed run: the retrieval call and the cognee recall are not repeated, and recalled memories are re-injected into the resumed prompt. The paused run has no final answer, so it makes no storage call; the approved run makes the single storage call on its final reply. Rejected turns are never stored and make no storage call.
+When a turn pauses for HITL approval, its retrieval routing (`user_id`, `memory_retrieval_decision`, `retrieval_triggered`, `retrieved_memories`) is saved under `memory_state` in the approval's `checkpoints` row, with the turn's provider/model selection under `model_selection`. Approving or rejecting restores it into the resumed run: Jev and the cognee recall are not repeated, and recalled memories are re-injected into the resumed prompt. The paused run schedules no consolidation; the resumed run does.
 
-## Storage: Session Graph, Then Main Graph
+## Storage: Session Consolidation
 
 ```text
-should_store = true
+finished turn ── node_consolidate: queue memory_session_merge due at now + SESSION_IDLE_TIMEOUT
+   │               (also "Save to memory now": a forced merge, due immediately)
+   … conversation continues: each turn pushes the due time out …
    │
-consolidate ── queue memory_session_write  (only for completed turns; approved HITL turns on resume)
-   │
-worker ─────── cognee.remember(memory, session_id=<user>__<session>, self_improvement=False)
-   │           queue memory_session_merge due at now + SESSION_IDLE_TIMEOUT
-   │
-   … conversation continues …
-   │
-worker ─────── memory_session_merge runs when due:
-                 conversation still active?  → reschedule for last activity + timeout
-                 nothing new since last merge? → no-op (duplicate idle event)
-                 otherwise → cognee.improve(dataset, session_ids=[<user>__<session>])
+worker ───────── memory_session_merge runs when due:
+                   conversation still active?        → reschedule for last activity + timeout
+                   no raw_turns after the watermark? → no-op (duplicate idle event)
+                   otherwise:
+                     1. read new raw_turns since the session's watermark (+ up to 6 earlier turns as context)
+                     2. filter: drop failed/offline replies and HITL pause notices; truncate long assistant replies
+                     3. secondary LLM, one call: previous facts + facts known from other chats (context)
+                        + transcript → complete updated fact list
+                     4. cognee, one call: remember() the session's facts document (first time)
+                                          or update() it in place (later)
+                     5. save facts, watermark, and the cognee document/dataset ids
 ```
 
-- The **session graph** is cognee's session cache for that conversation (SQLite-backed under the cognee data directory, so it survives restarts). It is not the agent's context window and is never searched by retrieval.
-- **Idle detection** uses the latest `raw_turns` row for the session, so any message (stored or not) keeps the session active.
-- **Exactly-once merging**: each successful merge records how many successful session writes it covered (`merged_write_count`). A merge with nothing new is a no-op, and merge jobs are keyed by their due time, so duplicate idle events collapse. Write counts only increase, which makes this race-free.
-- **Continued sessions**: after a merge, new worth-storing messages in the same session go to the same cognee session and trigger another merge after the next idle period.
-- **Failures**: write and merge failures retry with the queue's backoff, then dead-letter. A merge that cognee reports as `errored`, still `running`, or blocked by another run's lock is retried. A lock held by a run that agreed to cover these entries (`rerun_requested`) counts as success. `POST /api/memory/sessions/{session_id}/merge` forces a merge for recovery.
-- cognee's own automatic session bridging is disabled (`IMPROVE_AUTO_ENABLED=false`) so merges follow `SESSION_IDLE_TIMEOUT`.
+**Distillation** (`SESSION_FACTS_PROMPT`). The secondary LLM returns `{"facts": [...]}`: short third-person sentences about the user only, covering biographical details, relationships, stable preferences and habits, persistent goals and projects, standing instructions, and lasting outcomes of actions the assistant confirmed it completed. It never records small talk, temporary context, general knowledge, or the assistant's suggestions, recommendations, or assumptions: facts come from what the user said, and assistant lines only show whether a requested action succeeded. Earlier facts are kept unless the transcript corrects them, duplicates are merged, and names are written the same way every time (full organization names, locations as separate facts) because cognee merges entities only on exact names. Output is validated, deduplicated, and capped at 40 facts.
 
-Explicit writes skip Jev and the session: `POST /api/memory/fact`, `POST /api/memory/procedure`, and the legacy backfill queue `cognee_ingest` jobs that call `cognee.remember(...)` without a session, writing straight into the main graph.
+**Cross-chat context.** The distiller also receives the facts already recorded from the user's other chats (most recent first, up to 60 facts / 4,000 characters), as context only. It must not repeat them, and it uses the user's name from them. This matters because the assistant often repeats recalled memories in its replies ("Since you study at Thapar..."); without the context those echoes were stored again in every chat, and chats that never mention the user's name produced a separate "User" entity. Any distilled fact identical to a known one is also dropped deterministically.
+
+**Only distilled facts reach cognee.** cognee stores a document's raw text as chunks and summarizes each chunk with its own fixed prompt, and retrieval reads those summaries (`SUMMARIES`). Ingesting the transcript itself would put assistant suggestions into what recall returns, so the transcript never leaves SQLite: cognee's chunks, summaries, and graph all derive from the fact list. cognee's graph extraction additionally uses a custom prompt (`GRAPH_EXTRACTION_PROMPT`) that keeps only durable user information, keeps entity names stable, and requires edges.
+
+**One document per chat, updated in place.** Each session's facts live in one cognee document with a deterministic id (`session_document_id(dataset, user, session)`). The first consolidation creates it with `cognee.remember(DataItem(data_id=...))`; later ones call `cognee.update(data_id, ...)`, which replaces the document's chunks, summary, and graph instead of adding a second copy. cognee deduplicates entities and edges by exact name across documents, so a person mentioned in several chats is one node.
+
+**State** is kept per session in `memory_session_consolidations`: the facts so far, the `raw_turns` rowid consolidated up to (watermark), and the cognee document and dataset ids. Renaming a chat carries the row over, so its turns are not consolidated twice.
+
+- **Idle detection** uses the session's latest `raw_turns` row, so any message keeps the session active.
+- **Exactly once**: merge jobs are keyed by their due time, so duplicate idle events collapse, and a run with no new turns is a no-op. The watermark only advances after a successful write.
+- **Large backlogs** are processed oldest first in ~12,000-character batches; each batch queues a follow-up until the session is caught up.
+- **Nothing durable** (`{"facts": []}`) writes nothing; unchanged facts skip the cognee call.
+- **Failures**: a distillation error, invalid output, unavailable secondary LLM, or a cognee write reported as `errored` is retried with the queue's backoff, then dead-lettered, without advancing the watermark. cognee disabled or missing fails fast (non-retryable).
+- cognee's own session cache and automatic improve are disabled (`CACHING=false`, `IMPROVE_AUTO_ENABLED=false`): the transcript lives in SQLite.
+
+Explicit writes skip consolidation: `POST /api/memory/fact`, `POST /api/memory/procedure`, and the legacy backfill queue `cognee_ingest` jobs that call `cognee.remember(...)` directly.
 
 ## Retrieval
 
@@ -148,17 +149,16 @@ Tool selection stays with the primary LLM, and the existing policy and HITL stay
 
 The app is single-user and identifies conversations by `session_id`. `MEMORY_USER_ID` (default `default_user`) scopes memory:
 
-- cognee session ids are `<user>__<session>`, sanitised with a hash suffix so distinct ids can never collide.
+- Each session's facts document id is derived from the dataset, user, and session, so documents can never collide.
 - The default user's main graph is `MEMORY_COGNEE_DATASET`; any other user id gets `<dataset>_<user>`.
-- A merge only ever bridges its own session id.
+- A consolidation only reads its own session's `raw_turns` and only updates its own document.
 
 ## Durable Memory Jobs
 
 | Job type | Handler | Purpose |
 |---|---|---|
 | `summary_generation` | `SummaryGenerationJobHandler` | Short-term summary blocks (secondary LLM) |
-| `memory_session_write` | `MemorySessionWriteJobHandler` | Add a worth-storing turn to the cognee session; schedule the idle merge |
-| `memory_session_merge` | `MemorySessionMergeJobHandler` | Merge an idle session into the main graph |
+| `memory_session_merge` | `MemorySessionMergeJobHandler` | Consolidate an idle (or saved) session's raw transcript into the main graph |
 | `cognee_ingest` | `CogneeIngestJobHandler` | Explicit writes (API, backfill) straight into the main graph |
 
 The queue (`memory_jobs`, `src/memory/job_repository.py`) provides idempotency keys, delayed `available_at`, retries with backoff, dead letters, and stale-job recovery. The API starts the worker in-process (`src/memory/worker_runtime.py`); chat never runs jobs inline. When cognee is disabled or not installed, cognee jobs fail as non-retryable so the problem is visible in dead letters.
@@ -178,9 +178,9 @@ Unchanged. `src/memory/token_budget.py`, `src/memory/summary_blocks.py`, and `sr
 | `JEV_TIMEOUT_SECONDS` | `5` | Per-decision timeout |
 | `TOOL_JEV_ENABLED` | `true` | Jev review of medium-risk tool calls |
 | `COGNEE_ENABLED` | `true` | Long-term memory on/off |
-| `MEMORY_STORAGE_ENABLED` | `true` | Allow session writes |
+| `MEMORY_STORAGE_ENABLED` | `true` | Allow session consolidation |
 | `MEMORY_RETRIEVAL_ENABLED` | `true` | Allow main-graph recall |
-| `SESSION_IDLE_TIMEOUT` | `30` | Minutes of inactivity before a session merges |
+| `SESSION_IDLE_TIMEOUT` | `30` | Minutes of inactivity before a session is consolidated |
 | `MEMORY_USER_ID` | `default_user` | Memory scope (letters, digits, `_`, `-`) |
 | `MEMORY_COGNEE_DATASET` | `ivo_memory` | Main graph dataset |
 | `MEMORY_COGNEE_DATA_DIR` | `.agent/cognee` | cognee storage |
@@ -193,13 +193,13 @@ cognee's LLM and embedding models and keys come from the `AI_PROVIDER` profile a
 
 ## Saving A Chat Early
 
-The **Save to memory now** button in the Chat header merges the current chat's session into the main graph immediately instead of waiting for `SESSION_IDLE_TIMEOUT`. It queues a forced `memory_session_merge` (`POST /api/memory/sessions/{session_id}/merge`), then polls `GET /api/memory/observability/jobs/{job_id}` and reports one of: saved, nothing new to save (Jev has not marked anything in the chat as worth storing since the last merge), failed with the redacted error, or still running. A forced merge with nothing new is a no-op, so pressing it twice is safe.
+The **Save to memory now** button in the Chat header consolidates the current chat immediately instead of waiting for `SESSION_IDLE_TIMEOUT`. It queues a forced `memory_session_merge` (`POST /api/memory/sessions/{session_id}/merge`), then polls `GET /api/memory/observability/jobs/{job_id}` and reports one of: saved, nothing new to save (no new turns since the last consolidation), failed with the redacted error, or still running. Pressing it twice is safe.
 
 ## Viewing The Graph
 
-The **Memory Graph** tab draws the main graph from `GET /api/memory/graph` (read-only; session caches are never included). `CogneeMemory.graph_snapshot()` calls cognee's `visualize_graph_json` with `include_session_events=False` and a node cap (`max_nodes`, 10–1000, default 300), then compacts it to `id`, `name`, `type`, a 400-character `detail`, and `degree` per node and `source`, `target`, `relation` per link. An empty or not-yet-created dataset returns an empty graph.
+The **Memory Graph** tab draws the main graph from `GET /api/memory/graph` (read-only). `CogneeMemory.graph_snapshot()` calls cognee's `visualize_graph_json` with `include_session_events=False` and a node cap (`max_nodes`, 10–1000, default 300), then compacts it to `id`, `name`, `type`, a 400-character `detail`, and `degree` per node and `source`, `target`, `relation` per link. An empty or not-yet-created dataset returns an empty graph.
 
-The view shows everything by default, with cognee's bookkeeping nodes (`TextDocument`, `DocumentChunk`, `TextSummary`, `NodeSet`, …) muted and a toggle to hide them. In cognee 1.6, extracted entities usually connect through the chunk they came from (`contains`) and their type (`is_a`) rather than directly to each other, so hiding bookkeeping nodes can leave entities unconnected.
+The view shows everything by default, with cognee's bookkeeping nodes (`TextDocument`, `DocumentChunk`, `TextSummary`, `NodeSet`, …) muted and a toggle to hide them. Entities are connected by extracted relationships (`friend_of`, `lives_in`, `studies_at`, …). cognee's `KnowledgeGraph` schema declares edges optional, and smaller models (gemini-3.5-flash-lite) then omit them, so `CogneeMemory` marks `nodes` and `edges` required in the schema it sends to the LLM.
 
 ## Observability
 
@@ -207,29 +207,28 @@ Structured, content-free log events (logger `ivo.memory`, `src/memory/events.py`
 
 | Event | Fields |
 |---|---|
-| `memory.store.decision` | user_id, session_id, decision, source (`jev`/`rule`/`fallback`), latency_ms, error_category |
-| `memory.retrieve.decision` | same |
-| `memory.session.write` | user_id, session_id, success, latency_ms, error_category |
-| `memory.session.merge` | user_id, session_id, success, outcome, latency_ms, error_category |
+| `memory.retrieve.decision` | user_id, session_id, decision, source (`jev`/`rule`/`fallback`), latency_ms, error_category |
+| `memory.consolidate` | user_id, session_id, success, outcome (`created`/`updated`/`unchanged`/`no_facts`), facts, latency_ms, error_category |
 | `memory.retrieve` | user_id, session_id, success, hits, latency_ms, error_category |
 | `tool.route.decision` | session_id, tool_name, risk_class, requires_approval, source, latency_ms, error_category |
 
 No user text, tool arguments, or recalled content is logged.
 
-Read-only endpoints live under `/api/memory/observability/*`; `GET /api/memory/observability/long-term` reports cognee availability, Jev status (configured, model, tool review), and per-job-type pipeline counts. See [Memory Observability API](api-memory-observability.md).
+Read-only endpoints live under `/api/memory/observability/*`; `GET /api/memory/observability/long-term` reports cognee availability, Jev status (configured, model, tool review), per-job-type pipeline counts, and how many sessions have been consolidated. See [Memory Observability API](api-memory-observability.md).
 
 ## Table Ownership
 
 | Table | Owner |
 |---|---|
-| `raw_turns` | Short-term chat history; also the idle-activity signal |
+| `raw_turns` | Chat history: short-term context, the idle-activity signal, and the source for consolidation |
 | `summary_blocks` | Immutable summaries |
-| `memory_jobs` | Durable queue; session write/merge history |
+| `memory_jobs` | Durable queue; consolidation history |
+| `memory_session_consolidations` | Per-session facts, watermark, and cognee document id |
 | `dead_letter_jobs` | Exhausted worker failures |
 | `worker_heartbeats` | Worker status |
 | `approval_requests` | HITL approvals, including Jev escalations |
 
-Long-term knowledge lives in cognee's stores under `.agent/cognee`, not in SQLite.
+Long-term knowledge lives in cognee's stores under `.agent/cognee`. SQLite keeps each session's distilled fact list only to update its cognee document.
 
 ## Legacy Compatibility
 
@@ -237,7 +236,10 @@ The pre-cognee tables (`facts`, `episodes`, `pending_facts`, `structured_episode
 
 ## Known Limitations
 
-- **Session writes need embeddings.** cognee 1.6 saves a session entry and then embeds it for session recall. If the embedding provider is down, that step fails open only after a minute or two of retries, so each session write can occupy the single memory worker that long. The write timeout is 300 seconds so the fail-open completes; a write cut off later than that is retried and can duplicate the session entry.
-- **Merges need cognee's LLM.** `improve()` extracts graph knowledge with cognee's configured LLM (`LLM_API_KEY` etc.). Without one, merges retry and then dead-letter; force-merge after fixing the provider.
+- **Facts are only as good as the distillation model.** The secondary LLM decides what is durable; a small model can still slip (for example keep a detail the assistant assumed). Consolidating whole sessions with prior facts as context makes this less likely than per-turn decisions, and corrections in later turns replace earlier facts.
+- **Consolidation needs the secondary LLM and cognee's LLM and embeddings.** Without them, merges retry and then dead-letter; use "Save to memory now" after fixing the provider.
+- **Reworded repeats can slip through.** Exact repeats of facts known from other chats are dropped, and the distiller is told not to restate them, but a reworded copy (for example "Khusham's name is Khusham.") can still be stored. Entities and edges deduplicate by name, but each chat's document has its own summary, so recall can return such a fact twice.
+- **Corrections apply per chat.** A correction updates the chat it was made in; an older chat's document keeps its version, so the graph can hold both (for example two `lives_in` edges) until that older chat is consolidated again.
+- **An empty distillation never removes facts.** If a later pass returns no facts, the session's existing document is kept.
 - **Single-user identity.** Memory is scoped by `MEMORY_USER_ID`; the chat API has no per-request user, so all sessions in one deployment share that user's main graph.
 - **The retrieval trace bypasses Jev.** It shows what recall would return, not whether Jev would have asked for it.

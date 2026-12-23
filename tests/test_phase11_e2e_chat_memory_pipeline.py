@@ -66,7 +66,7 @@ def _teach(*documents):
 
 @pytest.fixture
 def retrieving_jev(fake_jev):
-    fake_jev.memory = {"should_store": False, "should_retrieve": True}
+    fake_jev.memory = {"should_retrieve": True}
     return fake_jev
 
 
@@ -78,9 +78,9 @@ def test_chat_retrieval_injects_one_cognee_block_and_writes_nothing(temp_db, fak
     )
 
     text = "what do you remember about my deployment pytest checklist?"
-    before = (_count(temp_db, "memory_jobs"), len(fake_cognee.remember_calls), len(fake_cognee.improve_calls))
+    before = (_count(temp_db, "memory_jobs"), len(fake_cognee.remember_calls), len(fake_cognee.update_calls))
     result = node_memory_router({"messages": [HumanMessage(content=text)], "session_id": "phase11-retrieval"})
-    after = (_count(temp_db, "memory_jobs"), len(fake_cognee.remember_calls), len(fake_cognee.improve_calls))
+    after = (_count(temp_db, "memory_jobs"), len(fake_cognee.remember_calls), len(fake_cognee.update_calls))
 
     blocks = _memory_blocks(result["messages"])
     assert result["retrieval_triggered"] is True

@@ -13,7 +13,6 @@ MemoryKind = Literal[
 MemoryJobType = Literal[
     "summary_generation",
     "cognee_ingest",
-    "memory_session_write",
     "memory_session_merge",
 ]
 

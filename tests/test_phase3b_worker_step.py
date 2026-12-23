@@ -203,7 +203,7 @@ def test_noop_worker_does_not_write_memory_behavior_tables(temp_db):
 
 
 def test_chat_still_works_when_worker_is_not_running(temp_db, fake_cognee, fake_jev, stub_primary_llm):
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
+    fake_jev.memory = {"should_retrieve": False}
     response = client.post(
         "/api/chat",
         json={
@@ -216,7 +216,7 @@ def test_chat_still_works_when_worker_is_not_running(temp_db, fake_cognee, fake_
 
     assert response.status_code == 200
     assert "response" in response.json()
-    # The session write is queued for the worker, not executed inline.
+    # Consolidation is scheduled for the worker, not executed inline.
     assert _count(temp_db, "memory_jobs") >= 1
     assert fake_cognee.remember_calls == []
     assert _count(temp_db, "worker_heartbeats") == 0

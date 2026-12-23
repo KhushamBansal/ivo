@@ -66,8 +66,9 @@ def _rows(db_path, sql, params=()):
         conn.close()
 
 
-def _session_writes(db_path, session_id):
-    return _rows(db_path, "SELECT * FROM memory_jobs WHERE job_type = 'memory_session_write' AND session_id = ?", (session_id,))
+def _consolidations(db_path, session_id):
+    """Scheduled session consolidations (the only memory job a finished turn creates)."""
+    return _rows(db_path, "SELECT * FROM memory_jobs WHERE job_type = 'memory_session_merge' AND session_id = ?", (session_id,))
 
 
 def _pause(session_id):
@@ -86,64 +87,50 @@ def _turn_searches(fake_cognee):
     return [call for call in fake_cognee.search_calls if call["query_text"] == USER_TEXT]
 
 
-def test_pause_checkpoints_retrieval_routing_and_defers_storage(temp_db, fake_cognee, fake_jev, fake_llm):
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
+def test_pause_checkpoints_retrieval_routing_and_schedules_nothing(temp_db, fake_cognee, fake_jev, fake_llm):
+    fake_jev.memory = {"should_retrieve": False}
 
     paused = _pause("hitl-mem-pause")
 
     [approval] = _rows(temp_db, "SELECT checkpoint_id FROM approval_requests WHERE id = ?", (paused["pending_approval_id"],))
     [checkpoint] = _rows(temp_db, "SELECT state_json FROM checkpoints WHERE id = ?", (approval["checkpoint_id"],))
-    memory_state = json.loads(checkpoint["state_json"])["memory_state"]
-    assert memory_state["memory_retrieval_decision"]["should_retrieve"] is False
-    assert "memory_storage_decision" not in memory_state
-    # The paused turn has no final answer yet: no storage decision, no session write.
+    saved = json.loads(checkpoint["state_json"])
+    assert saved["memory_state"]["memory_retrieval_decision"]["should_retrieve"] is False
+    assert set(saved["memory_state"]) <= {"user_id", "memory_retrieval_decision", "retrieval_triggered", "retrieved_memories"}
+    # The paused turn is unfinished: Jev gated retrieval once, and no consolidation is scheduled yet.
     assert len(_jev_calls(fake_jev, "retrieve")) == 1
-    assert _jev_calls(fake_jev, "store") == []
-    assert _session_writes(temp_db, "hitl-mem-pause") == []
+    assert _consolidations(temp_db, "hitl-mem-pause") == []
 
 
-def test_approved_resume_decides_storage_once_on_the_final_answer(temp_db, fake_cognee, fake_jev, fake_llm):
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
+def test_approved_resume_schedules_consolidation_without_calling_jev_again(temp_db, fake_cognee, fake_jev, fake_llm):
+    fake_jev.memory = {"should_retrieve": False}
     paused = _pause("hitl-mem-approve")
 
     resumed = resume_graph_after_approval(paused["pending_approval_id"], "APPROVED")
 
     assert resumed["status"] == "APPROVED"
     assert len(_jev_calls(fake_jev, "retrieve")) == 1
-    [store_call] = _jev_calls(fake_jev, "store")
-    assert "Assistant reply:" in store_call["user"]
-    [job] = _session_writes(temp_db, "hitl-mem-approve")
-    assert USER_TEXT in json.loads(job["payload_json"])["text"]
+    assert len(_consolidations(temp_db, "hitl-mem-approve")) == 1
     [approval] = _rows(temp_db, "SELECT checkpoint_id FROM approval_requests WHERE id = ?", (paused["pending_approval_id"],))
     [checkpoint] = _rows(temp_db, "SELECT status FROM checkpoints WHERE id = ?", (approval["checkpoint_id"],))
     assert checkpoint["status"] == "RESTORED"
 
 
-def test_approved_resume_respects_should_store_false(temp_db, fake_cognee, fake_jev, fake_llm):
-    fake_jev.memory = {"should_store": False, "should_retrieve": False}
-    paused = _pause("hitl-mem-nostore")
-
-    resume_graph_after_approval(paused["pending_approval_id"], "APPROVED")
-
-    assert _session_writes(temp_db, "hitl-mem-nostore") == []
-    assert len(_jev_calls(fake_jev, "store")) == 1
-
-
-def test_rejected_resume_is_never_stored_and_does_not_call_jev(temp_db, fake_cognee, fake_jev, fake_llm):
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
+def test_rejected_resume_does_not_call_jev_again(temp_db, fake_cognee, fake_jev, fake_llm):
+    fake_jev.memory = {"should_retrieve": False}
     paused = _pause("hitl-mem-reject")
 
     resumed = resume_graph_after_approval(paused["pending_approval_id"], "REJECTED")
 
     assert resumed["status"] == "REJECTED"
-    assert _session_writes(temp_db, "hitl-mem-reject") == []
     assert len(_jev_calls(fake_jev, "retrieve")) == 1
-    assert _jev_calls(fake_jev, "store") == []
+    # What the user said is still consolidated later; the transcript judges what is durable.
+    assert len(_consolidations(temp_db, "hitl-mem-reject")) == 1
 
 
 def test_resume_reinjects_recalled_memory_without_searching_again(temp_db, fake_cognee, fake_jev, fake_llm):
     get_cognee_memory().remember_permanent(["The vendor plan reviewer should always be Priya."])
-    fake_jev.memory = {"should_store": False, "should_retrieve": True}
+    fake_jev.memory = {"should_retrieve": True}
     paused = _pause("hitl-mem-recall")
     assert paused["retrieval_triggered"] is True
     assert len(_turn_searches(fake_cognee)) == 1
@@ -161,7 +148,7 @@ def test_resume_reinjects_recalled_memory_without_searching_again(temp_db, fake_
 
 
 def test_resume_from_checkpoint_without_memory_state_still_works(temp_db, fake_cognee, fake_jev, fake_llm):
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
+    fake_jev.memory = {"should_retrieve": False}
     paused = _pause("hitl-mem-old")
     [approval] = _rows(temp_db, "SELECT checkpoint_id FROM approval_requests WHERE id = ?", (paused["pending_approval_id"],))
     conn = sqlite3.connect(temp_db)
@@ -175,25 +162,29 @@ def test_resume_from_checkpoint_without_memory_state_still_works(temp_db, fake_c
 
     assert resumed["status"] == "APPROVED"
     assert len(_jev_calls(fake_jev, "retrieve")) == 1
-    assert len(_session_writes(temp_db, "hitl-mem-old")) == 1
+    assert len(_consolidations(temp_db, "hitl-mem-old")) == 1
 
 
-def test_chat_yes_approval_stores_the_original_request_not_the_reply(temp_db, fake_cognee, fake_jev, fake_llm):
+def test_chat_yes_approval_consolidates_the_whole_exchange(temp_db, fake_cognee, fake_jev, fake_llm, fake_distiller):
     from fastapi.testclient import TestClient
     from src.api.server import app
+    from src.memory.worker import process_one_memory_job
 
-    fake_jev.memory = {"should_store": True, "should_retrieve": False}
+    fake_jev.memory = {"should_retrieve": False}
     _pause("hitl-mem-chat-yes")
 
-    response = TestClient(app).post("/api/chat", json={"message": "yes", "session_id": "hitl-mem-chat-yes"})
+    client = TestClient(app)
+    response = client.post("/api/chat", json={"message": "yes", "session_id": "hitl-mem-chat-yes"})
+    assert response.status_code == 200 and response.json()["approval_status"] == "APPROVED"
 
-    assert response.status_code == 200
-    assert response.json()["approval_status"] == "APPROVED"
-    [store_call] = _jev_calls(fake_jev, "store")
-    assert store_call["user"].startswith(f"User message: {USER_TEXT}")
-    [job] = _session_writes(temp_db, "hitl-mem-chat-yes")
-    # The fake Jev distills the request it was shown; it must be the original one, not "yes".
-    assert json.loads(job["payload_json"])["text"] == USER_TEXT
+    # Save to memory now: the distiller reads the raw transcript, original request included.
+    client.post("/api/memory/sessions/hitl-mem-chat-yes/merge")
+    from datetime import datetime, timedelta, timezone
+
+    while process_one_memory_job("w", db_path=temp_db, now=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1)).job_id:
+        pass
+    [prompt] = [p for p in fake_distiller.prompts if USER_TEXT in p]
+    assert f"User: {USER_TEXT}" in prompt and "User: yes" in prompt
 
 
 def test_resume_keeps_the_turns_provider_and_model(temp_db, fake_cognee, fake_jev, monkeypatch):

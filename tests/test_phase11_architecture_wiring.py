@@ -117,7 +117,6 @@ def test_memory_job_handler_registry_final_shape():
     assert {job_type: handler.__class__.__name__ for job_type, handler in registry.items()} == {
         "summary_generation": "SummaryGenerationJobHandler",
         "cognee_ingest": "CogneeIngestJobHandler",
-        "memory_session_write": "MemorySessionWriteJobHandler",
         "memory_session_merge": "MemorySessionMergeJobHandler",
     }
 
@@ -152,7 +151,7 @@ def test_docs_exist_and_cover_required_phase11_topics():
         assert Path(path).exists(), path
 
     architecture = _text("docs/memory-architecture.md").lower()
-    for term in ["primary", "secondary", "memory_jobs", "cognee", "jev", "session_idle_timeout", "memory_session_merge", "should_store", "should_retrieve", "retrieval", "observability", "legacy"]:
+    for term in ["primary", "secondary", "memory_jobs", "cognee", "jev", "session_idle_timeout", "memory_session_merge", "consolidation", "raw_turns", "should_retrieve", "retrieval", "observability", "legacy"]:
         assert term in architecture
 
 

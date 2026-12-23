@@ -112,9 +112,9 @@ Example response:
   "version": "0.3.x",
   "jev": {"configured": true, "model": "jev-small", "tool_review_enabled": true},
   "pipeline": {
-    "memory_session_write": {"by_status": {"SUCCEEDED": 12}, "last_succeeded_at": "2026-10-03 09:15:02"},
     "memory_session_merge": {"by_status": {"SUCCEEDED": 3, "QUEUED": 1}, "last_succeeded_at": "2026-10-03 08:44:40"},
-    "cognee_ingest": {"by_status": {"SUCCEEDED": 1}, "last_succeeded_at": "2026-10-02 18:01:12"}
+    "cognee_ingest": {"by_status": {"SUCCEEDED": 1}, "last_succeeded_at": "2026-10-02 18:01:12"},
+    "consolidated_sessions": {"count": 2, "last_consolidated_at": "2026-10-03 08:44:40"}
   }
 }
 ```

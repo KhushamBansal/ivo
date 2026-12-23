@@ -326,7 +326,7 @@ def get_jobs_observability(
     }
 
 
-_JOB_RESULT_FIELDS = ("processed", "merged", "outcome", "skipped", "deferred", "merged_write_count", "documents_added", "message")
+_JOB_RESULT_FIELDS = ("processed", "merged", "outcome", "skipped", "deferred", "facts", "turns_processed", "more_pending", "documents_added", "message")
 
 
 def get_memory_job_status(job_id: str, db_path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
@@ -431,7 +431,7 @@ def get_long_term_memory_observability(db_path: Optional[Path] = None) -> Dict[s
     backend["error"] = truncate_preview(backend.get("error"), 240) if backend.get("error") else None
     pipeline: Dict[str, Any] = {}
     if "memory_jobs" in _table_names(db_path):
-        for job_type in ("memory_session_write", "memory_session_merge", "cognee_ingest"):
+        for job_type in ("memory_session_merge", "cognee_ingest"):
             rows = _rows(
                 "SELECT status, COUNT(*) AS count FROM memory_jobs WHERE job_type = ? GROUP BY status",
                 (job_type,),
@@ -446,6 +446,16 @@ def get_long_term_memory_observability(db_path: Optional[Path] = None) -> Dict[s
                 "by_status": {str(row["status"]): int(row["count"]) for row in rows},
                 "last_succeeded_at": (last or {}).get("value"),
             }
+    if "memory_session_consolidations" in _table_names(db_path):
+        consolidated = _one(
+            "SELECT COUNT(*) AS sessions, MAX(consolidated_at) AS last_at FROM memory_session_consolidations "
+            "WHERE cognee_data_id IS NOT NULL",
+            db_path=db_path,
+        ) or {}
+        pipeline["consolidated_sessions"] = {
+            "count": int(consolidated.get("sessions") or 0),
+            "last_consolidated_at": consolidated.get("last_at"),
+        }
     from src.memory.jev import get_jev_client
 
     jev = get_jev_client()

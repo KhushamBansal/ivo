@@ -255,7 +255,7 @@ def test_p7_8_data_inspector_all_allowed_tables(temp_db):
 def test_p7_9_memory_retrieval_through_api_chat(temp_db, fake_cognee, fake_jev):
     """P7 Item 9: Memory retrieval test through /api/chat endpoint."""
     get_cognee_memory().remember_permanent(["Fact about the user (user_preference): User prefers Python 3.11 and SQLite for local storage."])
-    fake_jev.memory = {"should_store": False, "should_retrieve": True}
+    fake_jev.memory = {"should_retrieve": True}
 
     resp = client.post("/api/chat", json={
         "message": "what is my preference for local storage?",
